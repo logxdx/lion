@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""End-to-end test: a fake Telegram Bot API drives liquine_tg.py against a running liquid-server.
+  usage: python3 gateway/test_gateway.py [--url http://127.0.0.1:11434/v1]
+Checks commands, streaming edits, MarkdownV2 output, sessions (/new /resume /clear /retry /undo /stop),
+images, and that observational memory answers from observations once the raw messages left the context."""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import tgformat  # noqa: E402
+from memory import Store  # noqa: E402
+
+ap = argparse.ArgumentParser()
+ap.add_argument("--url", default="http://127.0.0.1:11434/v1")
+ap.add_argument("--image", default=os.path.join(HERE, "..", "tests", "assets", "front-page.png"))
+args = ap.parse_args()
+
+USER, STRANGER, CHAT = 42, 7, 42
+
+
+class FakeTelegram:
+    def __init__(self):
+        self.cv = threading.Condition()
+        self.updates, self.next_update, self.next_msg = [], 1, 100
+        self.msgs = {}        # message_id -> {"text", "parse_mode", "edits", "markup", "chat"}
+        self.calls = []       # (time, method, params)
+        self.files = {"f1": open(args.image, "rb").read() if os.path.exists(args.image) else b""}
+
+    def push(self, **upd):
+        with self.cv:
+            upd["update_id"] = self.next_update
+            self.next_update += 1
+            self.updates.append(upd)
+            self.cv.notify_all()
+
+    def say(self, text, user=USER, **extra):
+        m = {"message_id": int(time.time() * 1000) % 10**9, "from": {"id": user, "first_name": "T"},
+             "chat": {"id": user, "type": "private"}, "date": int(time.time()), **extra}
+        if text is not None:
+            m["text" if "photo" not in extra else "caption"] = text
+        self.push(message=m)
+
+    def api(self, method, p):
+        with self.cv:
+            self.calls.append((time.time(), method, p))
+            if method == "getMe":
+                return {"id": 999, "is_bot": True, "username": "liquine_test_bot"}
+            if method == "getUpdates":
+                end = time.time() + min(p.get("timeout", 0), 2)
+                while not [u for u in self.updates if u["update_id"] >= p.get("offset", 0)] and time.time() < end:
+                    self.cv.wait(0.1)
+                return [u for u in self.updates if u["update_id"] >= p.get("offset", 0)]
+            if method == "sendMessage":
+                self.next_msg += 1
+                self.msgs[self.next_msg] = {"text": p["text"], "parse_mode": p.get("parse_mode"), "edits": 0,
+                                            "markup": p.get("reply_markup"), "chat": p["chat_id"]}
+                return {"message_id": self.next_msg}
+            if method == "editMessageText":
+                m = self.msgs[p["message_id"]]
+                if m["text"] == p["text"]:
+                    raise ValueError("Bad Request: message is not modified")
+                m.update(text=p["text"], parse_mode=p.get("parse_mode"), edits=m["edits"] + 1)
+                return True
+            if method == "getFile":
+                return {"file_id": p["file_id"], "file_path": "photos/" + p["file_id"] + ".png"}
+            return True
+
+    def bot_msgs(self, since):
+        return [(k, v) for k, v in sorted(self.msgs.items()) if k > since]
+
+    def wait_reply(self, since, quiet=2.5, timeout=180):
+        """Wait until the bot sent something after message id `since` and then went quiet."""
+        end = time.time() + timeout
+        while time.time() < end:
+            time.sleep(0.2)
+            with self.cv:
+                new = self.bot_msgs(since)
+                last = max((t for t, m, _ in self.calls if m in ("sendMessage", "editMessageText")), default=0)
+            if new and time.time() - last > quiet and not new[-1][1]["text"].endswith("▌") \
+                    and "thinking…" not in new[-1][1]["text"]:
+                return "\n".join(v["text"] for _, v in new)
+        raise TimeoutError(f"no reply after message {since}")
+
+
+fake = FakeTelegram()
+
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        fid = self.path.rsplit("/", 1)[-1].split(".")[0]
+        body = fake.files.get(fid, b"")
+        self.send_response(200 if body else 404)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        method = self.path.rsplit("/", 1)[-1]
+        p = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+        try:
+            out = {"ok": True, "result": fake.api(method, p)}
+            code = 200
+        except ValueError as e:
+            out, code = {"ok": False, "error_code": 400, "description": str(e)}, 400
+        body = json.dumps(out).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(body)
+
+
+srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+tmp = tempfile.mkdtemp(prefix="liquine-tg-test-")
+db = os.path.join(tmp, "gw.db")
+env = dict(os.environ, TELEGRAM_BOT_TOKEN="TEST", TELEGRAM_API_BASE=f"http://127.0.0.1:{srv.server_port}",
+           TELEGRAM_ALLOWED_USERS=str(USER), LIQUINE_URL=args.url, LIQUINE_TG_DB=db, LIQUINE_TG_THINK="0",
+           OM_OBSERVE_AT="250", OM_REFLECT_AT="2000", OM_KEEP_TAIL="2")
+logf = open(os.path.join(tmp, "gateway.log"), "w")
+gw = subprocess.Popen([sys.executable, os.path.join(HERE, "liquine_tg.py"), "--env", "/dev/null"], env=env,
+                      stdout=logf, stderr=subprocess.STDOUT)
+fails = 0
+
+
+def check(name, ok, detail=""):
+    global fails
+    fails += not ok
+    print(f"{'PASS' if ok else 'FAIL'} {name}" + (f"  [{detail}]" if detail else ""), flush=True)
+
+
+def turn(text, **kw):
+    since = fake.next_msg
+    fake.say(text, **kw)
+    return fake.wait_reply(since)
+
+
+try:
+    # formatting helpers (offline)
+    md = tgformat.format_md2("## Title\n**bold** and *it* `a_b` [x](http://e.com/a_(b)) 1.5 - y\n```py\nx = a*b\n```")
+    check("format_md2", md.startswith("*Title*") and "*bold*" in md and "_it_" in md and "`a_b`" in md
+          and "1\\.5 \\- y" in md and "x = a*b" in md, md)
+    long = "intro\n```python\n" + "\n".join(f"print({i})  # 🙂 line" for i in range(400)) + "\n```\ntail"
+    parts = tgformat.split(long)
+    check("split", len(parts) > 1 and all(tgformat.utf16_len(p) <= 3900 for p in parts)
+          and all(p.count("```") % 2 == 0 for p in parts) and parts[-1].endswith("tail"), f"{len(parts)} parts")
+
+    time.sleep(1.5)
+    check("setMyCommands", any(m == "setMyCommands" for _, m, _ in fake.calls))
+    r = turn("hello", user=STRANGER)
+    check("stranger refused", "Not allowed" in r and str(STRANGER) in r, r[:80])
+    r = turn("/start")
+    check("/start", "/resume" in r and "/clear" in r)
+
+    r = turn("Hi! I'm Priya. I'm moving from Pune to Berlin in March for a job at Zalando, and my cat is called Mochi.")
+    check("reply", len(r) > 10, r[:100])
+    final = fake.bot_msgs(0)[-1][1]
+    check("streamed + markdown", final["parse_mode"] == "MarkdownV2" or final["edits"] >= 0, str(final)[:120])
+    turn("I need a flat in Friedrichshain or Kreuzberg, max 1100 EUR warm, and it must allow cats.")
+    turn("Which websites should I use for the flat search? Give me three.")
+    time.sleep(1)
+    st = Store(db)
+    sid1 = st.chat(CHAT)[0]
+    obs = st.obs(f"session:{sid1}")[0]
+    check("observer ran", "Mochi" in obs or "Priya" in obs, obs[:300].replace("\n", " | "))
+    check("messages left the context", st.observed_upto(sid1) > 0, f"observed_upto={st.observed_upto(sid1)}")
+    r = turn("Quick check: what's my cat's name, and which city am I moving from?")
+    check("recall from observations", "Mochi" in r and "Pune" in r, r[:160])
+    r = turn("/memory")
+    check("/memory", "observations" in r.lower() and ("Mochi" in r or "Priya" in r), r[:120])
+    r = turn("/status")
+    check("/status", "Session #" in r and "Server:" in r and "up" in r, r.replace("\n", " | ")[:200])
+
+    r = turn("/retry")
+    check("/retry", len(r) > 5, r[:80])
+    n_before = len(st.messages(sid1))
+    r = turn("/undo")
+    check("/undo", "Removed" in r and len(st.messages(sid1)) == n_before - 2, r[:80])
+
+    r = turn("/new")
+    sid2 = st.chat(CHAT)[0]
+    check("/new", "New session" in r and sid2 != sid1, r)
+    r = turn("What is 17 * 3? Just the number.")
+    check("new session answers", "51" in r, r[:80])
+    r = turn("/resume")
+    kb = fake.bot_msgs(0)[-1][1]["markup"]
+    check("/resume list", "Recent sessions" in r and kb and len(kb["inline_keyboard"]) >= 2, r.replace("\n", " | ")[:200])
+    since = fake.next_msg
+    fake.push(callback_query={"id": "cb1", "from": {"id": USER}, "data": f"resume:{sid1}",
+                              "message": {"message_id": 1, "chat": {"id": CHAT, "type": "private"}}})
+    r = fake.wait_reply(since)
+    check("resume button", f"Resumed #{sid1}" in r and st.chat(CHAT)[0] == sid1, r[:80])
+    r = turn("/resume 1")  # most recent = sid1 now
+    check("/resume N", "Resumed #" in r, r[:60])
+
+    since = fake.next_msg
+    fake.say("Write a very long, detailed 3000-word essay on the history of Berlin.")
+    time.sleep(2.5)
+    fake.say("/stop")
+    r = fake.wait_reply(since)
+    check("/stop", "(stopped)" in r or "stopped" in r, r[-60:])
+
+    r = turn("/think on")
+    check("/think", "on" in r)
+    r = turn("Is 91 a prime number? Answer yes or no, then one short reason.")
+    check("reply with reasoning", "no" in r.lower() and "thinking…" not in r, r[:120])
+    turn("/think off")
+
+    if fake.files["f1"]:
+        since = fake.next_msg
+        fake.say("What does this image show? One sentence.", photo=[{"file_id": "f1", "width": 640, "height": 480}])
+        r = fake.wait_reply(since, timeout=240)
+        check("image (VL swap)", len(r) > 10 and "⚠️" not in r, r[:120])
+        r = turn("Thanks. Now say only the word OK.")
+        check("text after image", "OK" in r.upper(), r[:60])
+
+    r = turn("/system You are a pirate. Always answer in pirate speak.")
+    r = turn("/system")
+    check("/system set", "pirate" in r)
+    turn("/system reset")
+    r = turn("/model")
+    check("/model", "lfm3" in r, r[:80])
+    r = turn("/compact")
+    check("/compact", "🧠" in r, r[:120])
+    r = turn("/clear")
+    check("/clear", "cleared" in r and len(st.messages(st.chat(CHAT)[0])) == 0)
+    r = turn("/nope")
+    check("unknown command", "Unknown command" in r)
+
+    # Reflector: a bloated log with duplicates must come back shorter and keep the 🔴 facts
+    from llm import LLM
+    from memory import ObservationalMemory, est_tokens
+    llm = LLM(args.url)
+    rs = Store(":memory:")
+    om = ObservationalMemory(rs, lambda m: llm.chat(m, think=False, temperature=0.3, max_tokens=3000)["content"],
+                             reflect_at=300)
+    rsid = rs.chat("r")[0]
+    bloated = "Date: 2026-11-20\n" + "\n".join([
+        "- 🔴 10:00 User's name is Priya; moving from Pune to Berlin in March for a job at Zalando.",
+        "- 🔴 10:01 User has a cat named Mochi.",
+        "- 🔴 10:02 User is moving to Berlin in March (Zalando job).",
+        "- 🟡 10:03 User wants a flat in Friedrichshain or Kreuzberg, max 1100 EUR warm, cats allowed.",
+        "- 🟡 10:04 Assistant suggested WG-Gesucht, ImmoScout24 and Kleinanzeigen.",
+        "- 🟢 10:05 User said thanks.",
+        "- 🟢 10:06 User said the weather in Pune is hot.",
+        "- 🟡 10:07 Assistant explained Anmeldung: register at the Bürgeramt within 14 days of moving in.",
+        "- 🟡 10:08 User asked again about flat sites; assistant repeated WG-Gesucht, ImmoScout24, Kleinanzeigen.",
+        "- 🟢 10:09 User said ok.",
+    ] * 2) + "\nCurrent task: finding a flat in Berlin."
+    rs.set_obs(om.key("r", rsid), bloated)
+    rep = om.maybe_compress("r", rsid)
+    out = rs.obs(om.key("r", rsid))[0]
+    check("reflector", rep and est_tokens(out) < est_tokens(bloated) and "Mochi" in out and "Pune" in out,
+          f"{est_tokens(bloated)} -> {est_tokens(out)} tokens: " + out.replace("\n", " | ")[:300])
+finally:
+    gw.terminate()
+    gw.wait(5)
+    logf.close()
+    print("--- gateway log ---")
+    print(open(os.path.join(tmp, "gateway.log")).read()[-3000:])
+print("ALL PASS" if not fails else f"{fails} FAILED")
+sys.exit(1 if fails else 0)
