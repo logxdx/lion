@@ -11,6 +11,10 @@ The system prefix only changes when observations do, so the server's prompt cach
 Scope: "session" (default) keeps observations per session (/new starts with an empty memory);
 "chat" shares one observation log across all sessions of a chat (the bot remembers across /new).
 Independent of Telegram and of the engine: it needs only a callable `complete(messages) -> str`.
+
+Tool use: an agent turn is stored as user -> assistant (tool_calls in `extra`) -> tool results -> ... -> assistant
+(the answer). A call and its results always stay together: the Observer only cuts after a final answer, and results
+of earlier turns are clipped in the context (the current turn's are sent whole).
 """
 import json
 import re
@@ -23,7 +27,7 @@ CREATE TABLE IF NOT EXISTS chats (chat_id TEXT PRIMARY KEY, session_id INTEGER, 
 CREATE TABLE IF NOT EXISTS sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, chat_id TEXT NOT NULL, title TEXT DEFAULT '',
     created REAL, updated REAL, observed_upto INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER NOT NULL, role TEXT NOT NULL,
-    content TEXT NOT NULL, ts REAL, image TEXT);
+    content TEXT NOT NULL, ts REAL, image TEXT, extra TEXT);
 CREATE TABLE IF NOT EXISTS observations (key TEXT PRIMARY KEY, text TEXT DEFAULT '', updated REAL,
     observe_calls INTEGER DEFAULT 0, reflect_calls INTEGER DEFAULT 0);
 CREATE INDEX IF NOT EXISTS msg_session ON messages(session_id, id);
@@ -90,6 +94,16 @@ def _clean(text):
     return "\n".join(out)
 
 
+def _render(role, content, image, extra):
+    """One stored message as the Observer reads it (tool traffic shortened)."""
+    if role == "tool":
+        return f"Tool result ({extra.get('name', 'tool')}): {content[:600]}{'…' if len(content) > 600 else ''}"
+    if extra.get("tool_calls"):
+        calls = ", ".join(f"{c['function']['name']}({c['function']['arguments'][:200]})" for c in extra["tool_calls"])
+        return f"Assistant called {calls}" + (f" and said: {content}" if content else "")
+    return f"{'User' if role == 'user' else 'Assistant'}: {content}{' [sent an image]' if image else ''}"
+
+
 def _plausible(text):
     return sum(1 for ln in text.splitlines() if ln.lstrip().startswith("- ")) >= 1
 
@@ -102,6 +116,8 @@ class Store:
         self.db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
+        if "extra" not in [r[1] for r in self.db.execute("PRAGMA table_info(messages)")]:  # databases from before tools
+            self.db.execute("ALTER TABLE messages ADD COLUMN extra TEXT")
         self.lock = threading.RLock()
 
     def q(self, sql, *args):
@@ -156,19 +172,23 @@ class Store:
         self.q("UPDATE sessions SET observed_upto=0, title='' WHERE id=?", sid)
 
     # messages
-    def add(self, sid, role, content, image=None, ts=None):
+    def add(self, sid, role, content, image=None, ts=None, extra=None):
+        """extra: {"tool_calls": [...]} on an assistant message that called tools, {"tool_call_id", "name"} on a
+        tool result."""
         ts = ts or time.time()
         with self.lock:
-            mid = self.db.execute("INSERT INTO messages(session_id, role, content, ts, image) VALUES (?,?,?,?,?)",
-                                  (sid, role, content, ts, image)).lastrowid
+            mid = self.db.execute("INSERT INTO messages(session_id, role, content, ts, image, extra) VALUES (?,?,?,?,?,?)",
+                                  (sid, role, content, ts, image, json.dumps(extra) if extra else None)).lastrowid
             self.db.execute("UPDATE sessions SET updated=? WHERE id=?", (ts, sid))
             if role == "user":
                 self.db.execute("UPDATE sessions SET title=? WHERE id=? AND title=''", (content.strip()[:60], sid))
         return mid
 
     def messages(self, sid, after=0):
-        """(id, role, content, ts, image) with id > after."""
-        return self.q("SELECT id, role, content, ts, image FROM messages WHERE session_id=? AND id>? ORDER BY id", sid, after)
+        """(id, role, content, ts, image, extra) with id > after; extra is a dict ({} when none)."""
+        return [r[:5] + (json.loads(r[5]) if r[5] else {},) for r in
+                self.q("SELECT id, role, content, ts, image, extra FROM messages WHERE session_id=? AND id>? ORDER BY id",
+                       sid, after)]
 
     def observed_upto(self, sid):
         r = self.one("SELECT observed_upto FROM sessions WHERE id=?", sid)
@@ -191,11 +211,14 @@ class Store:
 
 
 class ObservationalMemory:
-    def __init__(self, store, complete, scope="session", observe_at=6000, reflect_at=3000, keep_tail=4, log=print):
-        """complete(messages: list[dict]) -> str  (one LLM call, any backend)."""
+    def __init__(self, store, complete, scope="session", observe_at=6000, reflect_at=3000, keep_tail=4, log=print,
+                 old_tool_chars=2000):
+        """complete(messages: list[dict]) -> str  (one LLM call, any backend).
+        old_tool_chars: tool results of earlier turns are clipped to this many characters in the context."""
         assert scope in ("session", "chat")
         self.store, self.complete, self.scope = store, complete, scope
         self.observe_at, self.reflect_at, self.keep_tail, self.log = observe_at, reflect_at, keep_tail, log
+        self.old_tool_chars = old_tool_chars
 
     def key(self, chat_id, sid):
         return f"chat:{chat_id}" if self.scope == "chat" else f"session:{sid}"
@@ -206,12 +229,20 @@ class ObservationalMemory:
         obs = self.store.obs(self.key(chat_id, sid))[0]
         sys_text = system + ("\n\n" + MEMORY_HEADER.format(obs=obs) if obs else "")
         rows = self.store.messages(sid, self.store.observed_upto(sid))
+        while rows and rows[0][1] != "user":  # never start on a tool result or a call cut from its turn
+            rows = rows[1:]
         msgs = [{"role": "system", "content": sys_text}]
         last_user = max((r[0] for r in rows if r[1] == "user"), default=None)
-        for mid, role, content, _ts, image in rows:
+        for mid, role, content, _ts, image, extra in rows:
             if image and mid == last_user:
                 msgs.append({"role": role, "content": [{"type": "image_url", "image_url": {"url": image}},
                                                          {"type": "text", "text": content}]})
+            elif role == "tool":
+                if mid < (last_user or 0) and len(content) > self.old_tool_chars:
+                    content = content[:self.old_tool_chars] + f"\n[... clipped; {len(content)} chars in all]"
+                msgs.append({"role": "tool", "tool_call_id": extra.get("tool_call_id", ""), "content": content})
+            elif extra.get("tool_calls"):
+                msgs.append({"role": "assistant", "content": content, "tool_calls": extra["tool_calls"]})
             else:
                 msgs.append({"role": role, "content": content + (" [image]" if image else "")})
         return msgs
@@ -232,8 +263,8 @@ class ObservationalMemory:
         rows = self.store.messages(sid, upto)
         if force or sum(est_tokens(r[2]) for r in rows) > self.observe_at:
             batch = rows[:len(rows) - self.keep_tail] if len(rows) > self.keep_tail else (rows if force else [])
-            # never split a user turn from its reply: end the batch on an assistant message
-            while batch and batch[-1][1] != "assistant":
+            # never split a turn: end the batch on a final answer (an assistant message that called no tools)
+            while batch and (batch[-1][1] != "assistant" or batch[-1][5].get("tool_calls")):
                 batch = batch[:-1]
             if batch:
                 n = self._observe(chat_id, sid, batch)
@@ -249,9 +280,8 @@ class ObservationalMemory:
     def _observe(self, chat_id, sid, batch):
         key = self.key(chat_id, sid)
         prev = self.store.obs(key)[0]
-        convo = "\n\n".join(f"[{time.strftime('%Y-%m-%d %H:%M', time.localtime(ts))}] "
-                            f"{'User' if role == 'user' else 'Assistant'}: {content}{' [sent an image]' if image else ''}"
-                            for _id, role, content, ts, image in batch)
+        convo = "\n\n".join(f"[{time.strftime('%Y-%m-%d %H:%M', time.localtime(ts))}] {_render(role, content, image, extra)}"
+                            for _id, role, content, ts, image, extra in batch)
         user = (f"Existing observations:\n{prev or '(none)'}\n\n" if prev else "") + f"Conversation to observe:\n{convo}"
         for _ in range(2):
             out = _clean(self.complete([{"role": "system", "content": OBSERVER_PROMPT}, {"role": "user", "content": user}]))

@@ -1,26 +1,28 @@
-# liquine-tg: Telegram gateway with observational memory
+# liquine-tg: Telegram gateway with an agent loop and observational memory
 
-A small Telegram bot in front of `liquid-server` (or any OpenAI-compatible `/v1` server). Python stdlib only,
-no pip installs. It runs as its own process and reaches the engine only over HTTP.
+A small Telegram bot for any OpenAI-compatible `/v1` server: lion or our engines, llama-server, vLLM, SGLang,
+Ollama, LM Studio, OpenAI, OpenRouter. Python stdlib only, no pip installs. It runs as its own process and reaches
+the model only through the chat completions API. Node is needed only for the web tools.
 
 ## Run
 
 ```sh
-./serve.sh                                  # the engine, as usual
-cp gateway/.env.example gateway/.env        # token from @BotFather + your Telegram user id
+cp gateway/.env.example gateway/.env        # token from @BotFather, your Telegram user id, the server's URL/models
 python3 gateway/liquine_tg.py               # or: --env /path/to/file
 ```
 
 Don't know your user id? Message the bot: it refuses you and tells you your id. Add it to `TELEGRAM_ALLOWED_USERS`.
-All settings are listed at the top of `liquine_tg.py`.
+All settings are listed at the top of `liquine_tg.py`. With no `LIQUINE_MODEL` the bot uses the first model the
+server lists; with no `LIQUINE_VL_MODEL` images go to that same model.
 
 ## What it does
 
 - Streams replies by editing one message (about 1 edit/s), then sends the final text as MarkdownV2.
   If Telegram rejects the markup, it falls back to plain text. Long replies are split at the 4096 limit,
   and code fences are closed and reopened across the pieces.
-- Photos and image documents go to `lfm3-vl` for that turn only. Later turns see `[image]` plus the
-  reply, so the text model stays loaded.
+- Runs tools in a loop (below): web search and fetch, reminders and scheduled tasks.
+- Photos and image documents go to `LIQUINE_VL_MODEL` (e.g. `lfm3-vl`) for that turn only, without tools.
+  Later turns see `[image]` plus the reply, so the text model stays loaded.
 - One worker per chat keeps turns in order. Different chats run in parallel, up to the server's slots.
 - In groups the bot answers only replies to it, `@mentions` and commands.
 
@@ -33,7 +35,64 @@ All settings are listed at the top of `liquine_tg.py`.
 | `/stop` | cancel the reply in progress (the connection is closed, so the server frees the slot) |
 | `/memory` `/compact` `/forget` | show the observations / observe and reflect now / wipe them |
 | `/think on\|off` `/model` `/system` | per-chat reasoning, model, system prompt (`/system reset`) |
+| `/tools` | this chat's tools as buttons; `/tools on\|off NAME…`, `/tools all\|none\|default` |
+| `/rounds` | tool rounds per reply: `/rounds N` (1-20), `/rounds default` |
+| `/reminders` | active reminders and scheduled tasks, tap one to cancel; `/reminders cancel N` |
 | `/status` `/help` | |
+
+## Agent loop and tools (`tools.py`)
+
+Each reply is a loop. The model is called with the chat's tools (OpenAI `tools`, native `tool_calls`). While it
+asks for tools, the bot runs them, appends the results and calls the model again. The preview message shows each
+step (`🔎 query ✓`, `🌐 site ✓`), and the answer ends with the tools used (`🔧 web_search ×2 · web_fetch`).
+
+- **Round cap**: at most `LIQUINE_TG_MAX_ROUNDS` (default 6) tool rounds per reply, per chat with `/rounds`.
+  Then the model is called once more without tools and told to answer with what it has, so a looping model still
+  replies.
+- **Allowlist per chat**: `/tools` switches tools on and off for that chat (default `LIQUINE_TG_TOOLS`:
+  `web_search,web_fetch,reminder`; `pdf` is available but off). Only the chat's tools are sent to the model, and
+  a call to any other tool is refused with an error the model sees. `/tools none` makes it a plain chat bot.
+- **Guards**:
+  - An identical call (same tool, same arguments) runs once per reply; a repeat gets a note to use the earlier
+    result.
+  - Malformed JSON arguments go back to the model as an error.
+  - Results are cut to `LIQUINE_TG_TOOL_CHARS` (12000); once the turn is over they shrink to
+    `LIQUINE_TG_OLD_TOOL_CHARS` (2000) in the context.
+  - `pdf` only reads http(s) URLs, never files on the machine.
+  - `/stop` also abandons a running tool call.
+- **Storage**: a turn is stored as user → assistant (`tool_calls`) → tool results → … → answer, and only once it
+  has an answer. A stopped or failed turn leaves just your message (`/retry` runs it again). `/undo` removes the
+  whole turn. The Observer only cuts after a final answer, so a call is never separated from its result.
+
+**Web tools** (`web_search`, `web_fetch`, `pdf`) are the repo's `tools/webtools`. The gateway runs them itself with
+node (`LIQUINE_TG_WEBTOOLS`: a folder, default the repo's, once `npm ci` has run there), so they work with any model
+server. `LIQUINE_TG_WEBTOOLS=server` uses the model server's `/tools` instead (lion, liquid-server, raon-server or
+llama-server serve them), and `off` drops them.
+
+**Reminders and scheduled tasks** (`reminder` tool, one tool with `action` = add / list / cancel):
+- *When*: `in_minutes`, or `at` (`HH:MM` for the next one, or `YYYY-MM-DD HH:MM`, local time).
+- *Repeat*: `hourly`, `daily`, `weekdays`, `weekly`, `monthly`, or any 5-field cron expression such as
+  `30 8 * * 1-5`. The first firing is always a match, so "weekdays at 9", set on a Saturday, starts Monday.
+- *Task*: `task=true` makes it a scheduled task. When it fires, the bot carries out the text as an instruction
+  (e.g. "search today's AI news and summarise it") and sends the result. Without it, the text is sent as a reminder.
+- *Storage and timing*: reminders live in the same sqlite file and survive restarts. Missed ones fire late, with a
+  note. Repeats are at least `LIQUINE_TG_MIN_REPEAT` minutes (5) apart, and a chat has at most
+  `LIQUINE_TG_MAX_REMINDERS` (50).
+- *Ordering*: a scheduled task runs as a turn of its chat, queued behind the reply in progress, and cannot schedule
+  further reminders. A reminder is noted in the session after the running turn, so it never lands inside one.
+
+## Working with any server (`llm.py`)
+
+Only standard chat completions fields are required. Two extras help our engines and are dropped by themselves when a
+server refuses them:
+- `chat_template_kwargs.enable_thinking`: `/think`. llama.cpp, vLLM, SGLang and our engines read it; OpenAI rejects it.
+- `stream_options.include_usage`: token counts.
+
+After a 400 with either present, the request is retried without them, and they stay off. If a server refuses
+`tools` (llama-server without `--jinja`, vLLM without `--enable-auto-tool-choice`, a model without tool support),
+that turn is retried without tools. The model then stays tool-less until restart, and `/tools` says why.
+Reasoning arrives as `reasoning_content` or `reasoning`; `<think>…</think>` left in the content by servers without a
+reasoning parser is hidden and not stored.
 
 ## Observational memory (`memory.py`)
 
@@ -74,11 +133,23 @@ Current task: finding a flat in Berlin.
 ## Test
 
 ```sh
-python3 gateway/test_gateway.py      # needs a running liquid-server; fakes the Telegram Bot API
+python3 gateway/test_tools.py        # offline: cron, time parsing, the reminder tool
+python3 gateway/test_agent.py        # offline: the agent loop against a scripted fake server and fake Telegram
+python3 gateway/test_gateway.py      # live: needs a running server (default lion, lfm3 + lfm3-vl); fakes Telegram
 ```
 
-It covers the commands, streaming and MarkdownV2, sessions, `/stop`, images (VL swap), recall answered from
-observations after the raw messages left the context, and the Reflector.
+- `test_agent.py` needs no GPU. It covers:
+  - tool rounds, with tool-call deltas streamed OpenAI style;
+  - the round cap and its final answer, and dedupe of repeated calls;
+  - the allowlist (commands, buttons, refused calls), bad JSON, the `pdf` guard, and `/stop` mid-tool;
+  - storage and replay of tool turns, `/undo`, and the Observer boundary;
+  - reminders, scheduled tasks and `/reminders`;
+  - a strict server that rejects the extras and `tools`.
+- `test_gateway.py` covers, with the real model:
+  - the commands, streaming and MarkdownV2, sessions, `/stop`, and images (VL swap);
+  - recall answered from observations after the raw messages left the context, and the Reflector;
+  - tool use: no tool for 12 × 12, `web_search` for a current fact, and a reminder set for the right time that
+    fires.
 
 The MarkdownV2 conversion in `tgformat.py` is adapted from
 [hermes-agent](https://github.com/NousResearch/hermes-agent) (MIT, Nous Research).

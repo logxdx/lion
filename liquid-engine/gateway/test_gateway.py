@@ -21,6 +21,10 @@ from memory import Store  # noqa: E402
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--url", default="http://127.0.0.1:11434/v1")
+ap.add_argument("--model", default="lfm3")
+ap.add_argument("--vl-model", default="lfm3-vl")
+ap.add_argument("--webtools", default="", help="tools/webtools folder the gateway runs (default: its own lookup), "
+                                               "'server' or 'off'")
 ap.add_argument("--image", default=os.path.join(HERE, "..", "tests", "assets", "front-page.png"))
 args = ap.parse_args()
 
@@ -126,7 +130,8 @@ tmp = tempfile.mkdtemp(prefix="liquine-tg-test-")
 db = os.path.join(tmp, "gw.db")
 env = dict(os.environ, TELEGRAM_BOT_TOKEN="TEST", TELEGRAM_API_BASE=f"http://127.0.0.1:{srv.server_port}",
            TELEGRAM_ALLOWED_USERS=str(USER), LIQUINE_URL=args.url, LIQUINE_TG_DB=db, LIQUINE_TG_THINK="0",
-           OM_OBSERVE_AT="250", OM_REFLECT_AT="2000", OM_KEEP_TAIL="2")
+           OM_OBSERVE_AT="250", OM_REFLECT_AT="2000", OM_KEEP_TAIL="2", LIQUINE_MODEL=args.model,
+           LIQUINE_VL_MODEL=args.vl_model, LIQUINE_TG_WEBTOOLS=args.webtools)
 logf = open(os.path.join(tmp, "gateway.log"), "w")
 gw = subprocess.Popen([sys.executable, os.path.join(HERE, "liquine_tg.py"), "--env", "/dev/null"], env=env,
                       stdout=logf, stderr=subprocess.STDOUT)
@@ -236,6 +241,29 @@ try:
     check("/clear", "cleared" in r and len(st.messages(st.chat(CHAT)[0])) == 0)
     r = turn("/nope")
     check("unknown command", "Unknown command" in r)
+
+    # agent loop with the real model: does it pick the right tool with sensible arguments?
+    r = turn("/tools")
+    check("/tools lists web and reminder tools", "✅ web_search" in r and "✅ reminder" in r, r.replace("\n", " | ")[:200])
+    r = turn("What is 12 * 12? Just the number.")
+    check("no tool for a plain question", "144" in r and "🔧" not in r, r[:80])
+    since = fake.next_msg
+    fake.say("Search the web: what is the latest stable version of the Linux kernel? Give the version number and the "
+             "link you used.")
+    r = fake.wait_reply(since, quiet=4, timeout=300)
+    check("web_search used for a current fact", "🔧 web" in r.replace("\\", "") and re.search(r"\d+\.\d+", r),
+          r.replace("\n", " | ")[-300:])
+    t0 = time.time()
+    r = turn("Remind me in 1 minute to drink water.")
+    rows = Store(db).q("SELECT text, due, cron, task FROM reminders WHERE active=1")
+    check("reminder set with the right time", any("water" in t.lower() and 30 <= due - t0 <= 120 and not c
+                                                    for t, due, c, _ in rows), f"{rows} | {r[:120]}")
+    since = fake.next_msg
+    try:
+        r = fake.wait_reply(since, timeout=150)
+        check("reminder fires", "⏰" in r and "water" in r.lower(), r[:80])
+    except TimeoutError as err:
+        check("reminder fires", False, str(err))
 
     # Reflector: a bloated log with duplicates must come back shorter and keep the 🔴 facts
     from llm import LLM
