@@ -61,10 +61,11 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 WEBTOOLS_DIRS = [os.path.join(HERE, "..", "tools", "webtools"), os.path.join(HERE, "..", "..", "tools", "webtools")]
 DEFAULT_SYSTEM = ("You are a helpful, friendly assistant chatting on Telegram. Answer clearly and concisely; "
                   "use short paragraphs and Markdown only when it helps.")
-TOOLS_NOTE = "You can call tools. Use one when it helps; otherwise answer directly."
+TOOLS_NOTE = ("You can call tools. Call one only for information you do not have; answer arithmetic, general "
+              "knowledge, writing and conversation directly, without tools.")
 TOOL_HINTS = {
-    "web_search": "For anything recent, factual or that you are unsure of, use web_search, then web_fetch the best "
-                  "result if the snippets are not enough; cite the links you used.",
+    "web_search": "For recent events and current facts (news, prices, versions, schedules, weather), use web_search, "
+                  "then web_fetch the best result if the snippets are not enough; cite the links you used.",
     "reminder": "When the user asks to be reminded, or for something to be done at a time or on a schedule, use reminder.",
 }
 LAST_ROUND = ("You have used all your tool calls for this reply. Answer now from what you already have, and say "
