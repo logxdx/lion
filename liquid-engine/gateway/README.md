@@ -26,19 +26,34 @@ server lists; with no `LIQUINE_VL_MODEL` images go to that same model.
 - One worker per chat keeps turns in order. Different chats run in parallel, up to the server's slots.
 - In groups the bot answers only replies to it, `@mentions` and commands.
 
-| command | |
-|---|---|
-| `/new` | start a new session (the old one stays, `/resume` brings it back) |
-| `/resume` | recent sessions as buttons; `/resume N` (list position) or `/resume #id` |
-| `/clear` | wipe the current session's messages (and its memory, in session scope) |
-| `/retry` `/undo` | regenerate the last reply / drop the last exchange |
-| `/stop` | cancel the reply in progress (the connection is closed, so the server frees the slot) |
-| `/memory` `/compact` `/forget` | show the observations / observe and reflect now / wipe them |
-| `/think on\|off` `/model` `/system` | per-chat reasoning, model, system prompt (`/system reset`) |
-| `/tools` | this chat's tools as buttons; `/tools on\|off NAME…`, `/tools all\|none\|default` |
-| `/rounds` | tool rounds per reply: `/rounds N` (1-20), `/rounds default` |
-| `/reminders` | active reminders and scheduled tasks, tap one to cancel; `/reminders cancel N` |
-| `/status` `/help` | |
+Commands answer with Telegram inline buttons wherever one fits. Tapped menus update in place, and typed arguments
+still work.
+
+| command | buttons | typed form |
+|---|---|---|
+| `/start` `/help` | a menu: New, Resume, Tools, Model, Reasoning, Reminders, Memory, Status, System prompt, Tool rounds | |
+| `/new` | ↩️ back to the previous session, 📂 all sessions | |
+| `/resume` | one per recent session, 🆕 New session | `/resume N`, `/resume #id` |
+| `/clear` | 🧹 Clear / Cancel confirmation | `/clear now` |
+| `/forget` | 🗑 Forget / Cancel confirmation | `/forget now` |
+| `/memory` | 🧠 Compact now, 🗑 Forget… | |
+| `/think` | On / Off | `/think on\|off` |
+| `/model` | one per model the server lists | `/model NAME` |
+| `/system` | ✏️ Change (asks for the new prompt with a forced reply), ↩️ Reset to default | `/system <text>`, `/system reset` |
+| `/tools` | one toggle per tool; All / None / Default | `/tools on\|off NAME…`, `/tools all\|none\|default` |
+| `/rounds` | presets 1, 3, 6, 10, 20, 50, 100 and Default | `/rounds N` (1-100), `/rounds default` |
+| `/reminders` | ❌ one per reminder | `/reminders cancel N` |
+| `/status` | Model, Tools, Reasoning, Memory, Reminders | |
+| `/retry` `/undo` `/stop` `/compact` | see below | |
+
+Buttons on replies:
+- **While a reply is generated**, its preview message has ⏹ **Stop**, which acts at once, like `/stop`.
+- **The newest answer** has 🔁 **Retry** and ↩️ **Undo**. They move to each new answer, so an older reply can't be
+  retried by mistake.
+- **A reminder** comes with 😴 **10 min** / **1 hour** snooze buttons, plus 🛑 **Stop repeating** for a recurring
+  one.
+
+Button taps are acknowledged at once, even while a reply is running, and the action then runs in the chat's queue.
 
 ## Agent loop and tools (`tools.py`)
 
@@ -46,9 +61,12 @@ Each reply is a loop. The model is called with the chat's tools (OpenAI `tools`,
 asks for tools, the bot runs them, appends the results and calls the model again. The preview message shows each
 step (`🔎 query ✓`, `🌐 site ✓`), and the answer ends with the tools used (`🔧 web_search ×2 · web_fetch`).
 
-- **Round cap**: at most `LIQUINE_TG_MAX_ROUNDS` (default 6) tool rounds per reply, per chat with `/rounds`.
-  Then the model is called once more without tools and told to answer with what it has, so a looping model still
-  replies.
+- **Round cap**: at most `LIQUINE_TG_MAX_ROUNDS` (default 50, up to 100) tool rounds per reply, per chat with
+  `/rounds`.
+- **Output budget**: a reply also stops calling tools once its results add up to `LIQUINE_TG_TURN_TOOL_CHARS`
+  (default 120000 characters, about 30k tokens), so a long loop stays inside the model's context.
+- **When either limit is hit**, the model is called once more without tools and told to answer with what it has, so
+  a looping model still replies. The preview shows only the newest 8 steps.
 - **Allowlist per chat**: `/tools` switches tools on and off for that chat (default `LIQUINE_TG_TOOLS`:
   `web_search,web_fetch,reminder`; `pdf` is available but off). Only the chat's tools are sent to the model, and
   a call to any other tool is refused with an error the model sees. `/tools none` makes it a plain chat bot.
@@ -143,7 +161,10 @@ python3 gateway/test_gateway.py      # live: needs a running server (default lio
   - the round cap and its final answer, and dedupe of repeated calls;
   - the allowlist (commands, buttons, refused calls), bad JSON, the `pdf` guard, and `/stop` mid-tool;
   - storage and replay of tool turns, `/undo`, and the Observer boundary;
-  - reminders, scheduled tasks and `/reminders`;
+  - reminders, scheduled tasks, `/reminders` and snooze;
+  - the round presets up to 100 and the output budget;
+  - every widget: menus updated in place, Retry/Undo moving to the newest answer, ⏹ Stop on the preview, the
+    confirmations, and the ForceReply prompt edit;
   - a strict server that rejects the extras and `tools`.
 - `test_gateway.py` covers, with the real model:
   - the commands, streaming and MarkdownV2, sessions, `/stop`, and images (VL swap);

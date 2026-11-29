@@ -34,6 +34,7 @@ class Fake:
         self.tool_posts = []  # POST /tools bodies
         self.strict = False   # behave like a strict server: 400 on non-OpenAI fields and on tools
         self.rejected = []
+        self.toasts = []      # answerCallbackQuery texts
 
     def push(self, **upd):
         with self.cv:
@@ -60,11 +61,17 @@ class Fake:
                 self.next_msg += 1
                 self.msgs[self.next_msg] = {"text": p["text"], "markup": p.get("reply_markup"), "edits": 0}
                 return {"message_id": self.next_msg}
-            if method == "editMessageText":
+            if method == "editMessageText":  # as Telegram: an edit without reply_markup drops the buttons
                 m = self.msgs[p["message_id"]]
-                if m["text"] == p["text"] and m["markup"] == p.get("reply_markup", m["markup"]):
+                if m["text"] == p["text"] and m["markup"] == p.get("reply_markup"):
                     raise ValueError("Bad Request: message is not modified")
-                m.update(text=p["text"], markup=p.get("reply_markup", m["markup"]), edits=m["edits"] + 1)
+                m.update(text=p["text"], markup=p.get("reply_markup"), edits=m["edits"] + 1)
+                return True
+            if method == "editMessageReplyMarkup":
+                self.msgs[p["message_id"]]["markup"] = p.get("reply_markup")
+                return True
+            if method == "answerCallbackQuery":
+                self.toasts.append(p.get("text"))
                 return True
             return True
 
@@ -107,6 +114,8 @@ def script(body):
     n = len(results)
     if "Scheduled task" in text:
         return f"TASKOK tools={','.join(tools)}", []
+    if "BIGLOOP" in text and tools:
+        return "", [call("web_search", {"query": f"big{n}"}, f"c{n}")]
     if "LOOP" in text and tools:
         return "", [call("web_search", {"query": f"q{n}"}, f"c{n}")]
     if "REPEAT" in text and tools:
@@ -173,6 +182,8 @@ class H(BaseHTTPRequestHandler):
             q = (p.get("params") or {})
             if q.get("query") == "slow":
                 time.sleep(6)
+            if str(q.get("query", "")).startswith("big"):
+                return self.reply({"plain_text_response": "B" * 5000})
             return self.reply({"plain_text_response": f"RESULT[{p['tool']}:{q.get('query') or q.get('url')}]"})
         if self.path == "/v1/chat/completions":
             if fake.strict:
@@ -218,7 +229,8 @@ tmp = tempfile.mkdtemp(prefix="liquine-agent-test-")
 db = os.path.join(tmp, "gw.db")
 env = dict(os.environ, TELEGRAM_BOT_TOKEN="T", TELEGRAM_API_BASE=base, TELEGRAM_ALLOWED_USERS=str(USER),
            LIQUINE_URL=base + "/v1", LIQUINE_TG_DB=db, LIQUINE_TG_THINK="0", OM_OBSERVE_AT="60", OM_KEEP_TAIL="2",
-           OM_REFLECT_AT="5000", LIQUINE_TG_MAX_ROUNDS="4", LIQUINE_TG_WEBTOOLS="server")
+           OM_REFLECT_AT="5000", LIQUINE_TG_MAX_ROUNDS="4", LIQUINE_TG_WEBTOOLS="server",
+           LIQUINE_TG_TURN_TOOL_CHARS="12000")
 for k in ("LIQUINE_MODEL", "OPENAI_MODEL", "LIQUINE_VL_MODEL", "OPENAI_BASE_URL"):  # defaults come from the server
     env.pop(k, None)
 logf = open(os.path.join(tmp, "gateway.log"), "w")
@@ -243,6 +255,23 @@ def turn(text, **kw):
 
 def tool_names(req):
     return [t["function"]["name"] for t in req.get("tools") or []]
+
+
+def tap(data, mid, wait=1.2):
+    """Tap an inline button of message `mid`."""
+    fake.push(callback_query={"id": f"cb{fake.next_update}", "from": {"id": USER}, "data": data,
+                              "message": {"message_id": mid, "chat": {"id": CHAT, "type": "private"},
+                                          "text": fake.msgs.get(mid, {}).get("text", "")}})
+    time.sleep(wait)
+
+
+def buttons(mid):
+    m = (fake.msgs.get(mid) or {}).get("markup") or {}
+    return [b["callback_data"] for row in m.get("inline_keyboard", []) for b in row]
+
+
+def last_bot():
+    return fake.next_msg
 
 
 st = Store(db)
@@ -296,7 +325,8 @@ try:
 
     r, _ = turn("/tools")
     kb = fake.msgs[fake.next_msg]["markup"]["inline_keyboard"]
-    check("/tools menu", "✅ web_search" in r and "▫️ pdf" in r and len(kb) == 4, r.replace("\n", " | "))
+    check("/tools menu", "✅ web_search" in r and "▫️ pdf" in r and len(kb) == 5
+          and [b["callback_data"] for b in kb[-1]] == ["tools:all", "tools:none", "tools:default"], r.replace("\n", " | "))
     r, _ = turn("/tools off web_search")
     r, reqs = turn("hello")
     check("/tools off removes it from requests", tool_names(reqs[0]) == ["web_fetch", "reminder"], str(tool_names(reqs[0])))
@@ -354,6 +384,15 @@ try:
     check("reminder fires", "⏰ stretch" in r)
     time.sleep(0.5)
     check("fired reminder noted in the session", st.messages(st.chat(CHAT)[0])[-1][2] == "⏰ Reminder sent: stretch")
+    rmid = max(k for k, v in fake.msgs.items() if v["text"].startswith("⏰ stretch"))
+    rid = st.q("SELECT id FROM reminders WHERE text='stretch'")[0][0]
+    check("reminder has snooze buttons", buttons(rmid) == [f"snooze:{rid},10", f"snooze:{rid},60"], str(buttons(rmid)))
+    tap(f"snooze:{rid},10", rmid)
+    row = st.q("SELECT id, due FROM reminders WHERE text='stretch' AND active=1")
+    check("snooze schedules it again in 10 min", row and 580 < row[0][1] - time.time() < 610
+          and "Snoozed until" in fake.msgs[rmid]["text"] and buttons(rmid) == [], fake.msgs[rmid]["text"][-40:])
+    if row:
+        turn(f"/reminders cancel {row[0][0]}")
 
     n0 = len(fake.llm)
     r, _ = turn("task")
@@ -380,6 +419,109 @@ try:
     r, _ = turn("/status")
     check("/status shows tools", "Tools: web_search, web_fetch, reminder (up to 4 rounds); 0 reminders" in r,
           r.replace("\n", " | "))
+
+    # ---- widgets: menus that update in place, answer buttons, Stop, confirmations, ForceReply
+    r, _ = turn("/help")
+    mid = last_bot()
+    check("/help has the button menu", {"cmd:status", "cmd:tools", "cmd:new"} <= set(buttons(mid)), str(buttons(mid)))
+    since = fake.next_msg
+    tap("cmd:status", mid, wait=0.1)
+    r = fake.wait_reply(since)
+    check("menu button runs the command", "Session #" in r and "cmd:model" in buttons(last_bot()), r[:60])
+
+    r, _ = turn("/think")
+    mid = last_bot()
+    check("/think shows On/Off", buttons(mid) == ["think:on", "think:off"] and "off" in r, r[:60])
+    tap("think:on", mid)
+    check("tap On: setting + menu updated in place", st.chat(CHAT)[1].get("think") is True
+          and "Reasoning is on" in fake.msgs[mid]["text"] and "✅ On" in json.dumps(fake.msgs[mid]["markup"],
+                                                                                   ensure_ascii=False))
+    tap("think:off", mid)
+    r, _ = turn("/model")
+    mid = last_bot()
+    check("/model lists models as buttons", buttons(mid) == ["model:lfm3", "model:lfm3-vl"], str(buttons(mid)))
+    tap("model:lfm3-vl", mid)
+    check("tap a model", st.chat(CHAT)[1].get("model") == "lfm3-vl" and "Model: lfm3-vl" in fake.msgs[mid]["text"])
+    tap("model:lfm3", mid)
+
+    r, _ = turn("/rounds")
+    mid = last_bot()
+    check("/rounds presets up to 100", {"rounds:50", "rounds:100", "rounds:default"} <= set(buttons(mid))
+          and "Up to 4" in r, str(buttons(mid)))
+    tap("rounds:6", mid)
+    check("tap a preset", st.chat(CHAT)[1].get("rounds") == 6 and "Up to 6" in fake.msgs[mid]["text"])
+    r, _ = turn("/rounds 100")
+    check("/rounds 100 allowed", "Up to 100" in r, r[:40])
+    r, _ = turn("/rounds 101")
+    check("/rounds 101 refused", "Usage" in r, r[:40])
+    tap("rounds:default", mid)
+    check("Default button", "rounds" not in st.chat(CHAT)[1] and "✅ Default (4)" in json.dumps(
+        fake.msgs[mid]["markup"], ensure_ascii=False))
+    r, reqs = turn("BIGLOOP")
+    check("tool-output budget ends the loop", len([q for q in reqs if q.get("tools")]) == 3 and r.startswith("FINAL")
+          and LAST_ROUND_MARK in reqs[-1]["messages"][-1]["content"], f"{len(reqs)} calls: {r[:40]}")
+
+    r, _ = turn("/system")
+    mid = last_bot()
+    check("/system shows Change", buttons(mid) == ["sys:edit"] and "(default)" in r, r[:60])
+    tap("sys:edit", mid)
+    q = fake.msgs[last_bot()]
+    check("Change asks with ForceReply", (q["markup"] or {}).get("force_reply") is True, q["text"][:60])
+    r, _ = turn("You are a test bot.")
+    check("the reply sets the prompt", st.chat(CHAT)[1].get("system") == "You are a test bot."
+          and "System prompt set" in r and buttons(last_bot()) == ["sys:edit", "sys:reset"], r[:80])
+    since = fake.next_msg
+    tap("sys:reset", last_bot(), wait=0.1)
+    r = fake.wait_reply(since)
+    check("Reset button", "system" not in st.chat(CHAT)[1] and "reset" in r, r[:60])
+
+    r, _ = turn("hello buttons")
+    a1 = last_bot()
+    check("answer has Retry/Undo", buttons(a1) == ["act:retry", "act:undo"], str(buttons(a1)))
+    r, _ = turn("search widgets")
+    a2 = last_bot()
+    check("only the newest answer keeps them", buttons(a1) == [] and buttons(a2) == ["act:retry", "act:undo"])
+    n = len(st.messages(st.chat(CHAT)[0]))
+    since = fake.next_msg
+    tap("act:retry", a2, wait=0.1)
+    r = fake.wait_reply(since).replace("\\", "")
+    a3 = last_bot()
+    check("Retry button regenerates", "ANSWER from 1 results" in r and buttons(a2) == []
+          and buttons(a3) == ["act:retry", "act:undo"] and len(st.messages(st.chat(CHAT)[0])) == n, r[:60])
+    since = fake.next_msg
+    tap("act:undo", a2, wait=0.1)
+    r = fake.wait_reply(since)
+    check("an older answer's button is refused", "Only the newest" in r, r[:60])
+    since = fake.next_msg
+    tap("act:undo", a3, wait=0.1)
+    r = fake.wait_reply(since)
+    check("Undo button removes the turn", "Removed" in r and len(st.messages(st.chat(CHAT)[0])) == n - 4
+          and buttons(a3) == [], r[:60])
+
+    since = fake.next_msg
+    fake.say("slow")
+    time.sleep(1.5)
+    pv = last_bot()
+    has_stop = buttons(pv) == ["stop"]
+    t0 = time.time()
+    tap("stop", pv, wait=0.05)
+    r = fake.wait_reply(since, want="stopped")
+    check("⏹ Stop on the preview", has_stop and time.time() - t0 < 3 and "Stopping…" in fake.toasts
+          and "stop" not in buttons(pv), f"{time.time() - t0:.1f} s, buttons {buttons(pv)}")
+
+    r, _ = turn("/clear")
+    mid = last_bot()
+    n = len(st.messages(st.chat(CHAT)[0]))
+    check("/clear asks first", buttons(mid) == ["clear:yes", "clear:no"] and "can't be undone" in r, r[:60])
+    tap("clear:no", mid)
+    check("Cancel keeps it", len(st.messages(st.chat(CHAT)[0])) == n and "Kept" in fake.msgs[mid]["text"]
+          and buttons(mid) == [])
+    r, _ = turn("/clear")
+    tap("clear:yes", last_bot())
+    check("Clear button", len(st.messages(st.chat(CHAT)[0])) == 0 and "cleared" in fake.msgs[last_bot()]["text"])
+    turn("hi")
+    r, _ = turn("/new")
+    check("/new offers the way back", any(d.startswith("resume:") for d in buttons(last_bot())), str(buttons(last_bot())))
 
     # a strict server (OpenAI, llama-server without --jinja): non-standard fields and tools are refused with a 400
     fake.strict = True

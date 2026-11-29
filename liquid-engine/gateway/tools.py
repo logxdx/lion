@@ -359,6 +359,15 @@ class Reminders:
         self.store.q("UPDATE reminders SET active=0 WHERE id=? AND chat_id=?", rid, str(chat_id))
         return bool(n)
 
+    def snooze(self, chat_id, rid, minutes):
+        """A one-off copy of reminder `rid` (fired or not) due in `minutes`; -> its due time, or None."""
+        r = self.store.one("SELECT text, task FROM reminders WHERE id=? AND chat_id=?", rid, str(chat_id))
+        if not r:
+            return None
+        due = time.time() + minutes * 60
+        self.add(chat_id, r[0], due, None, bool(r[1]))
+        return due
+
     @staticmethod
     def describe(r, now=None):
         rid, _chat, text, due, cron, task = r[:6]

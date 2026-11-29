@@ -237,7 +237,7 @@ try:
     check("/model", "lfm3" in r, r[:80])
     r = turn("/compact")
     check("/compact", "🧠" in r, r[:120])
-    r = turn("/clear")
+    r = turn("/clear now")  # /clear alone asks with buttons first
     check("/clear", "cleared" in r and len(st.messages(st.chat(CHAT)[0])) == 0)
     r = turn("/nope")
     check("unknown command", "Unknown command" in r)

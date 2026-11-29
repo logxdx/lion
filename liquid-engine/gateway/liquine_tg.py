@@ -28,7 +28,9 @@ Configuration: environment variables, or KEY=value lines in gateway/.env (or the
   LIQUINE_TG_TOOLS         tools a chat starts with (default web_search,web_fetch,reminder; per chat with /tools).
                            The server's tools (GET /tools: web_search, web_fetch, pdf) plus the gateway's `reminder`
   LIQUINE_TOOLS_URL        with LIQUINE_TG_WEBTOOLS=server: where /tools lives (default LIQUINE_URL without /v1)
-  LIQUINE_TG_MAX_ROUNDS    tool rounds per reply before the model must answer (default 6, at most 20; /rounds)
+  LIQUINE_TG_MAX_ROUNDS    tool rounds per reply before the model must answer (default 50, at most 100; /rounds)
+  LIQUINE_TG_TURN_TOOL_CHARS  tool output one reply may gather before the model must answer (default 120000
+                           characters, ~30k tokens: keeps a long loop inside the model's context)
   LIQUINE_TG_TOOL_CHARS    a tool result is cut to this many characters (default 12000)
   LIQUINE_TG_OLD_TOOL_CHARS  ...and to this many once its turn is over (default 2000)
   LIQUINE_TG_TOOL_TIMEOUT  seconds per server tool call (default 180)
@@ -70,25 +72,32 @@ TOOL_HINTS = {
 }
 LAST_ROUND = ("You have used all your tool calls for this reply. Answer now from what you already have, and say "
               "briefly if something is still missing.")
-MAX_ROUNDS_CAP = 20
+MAX_ROUNDS_CAP = 100
+ROUND_PRESETS = (1, 3, 6, 10, 20, 50, 100)
+MENU = [[("🆕 New session", "cmd:new"), ("📂 Resume", "cmd:resume")],
+        [("🧰 Tools", "cmd:tools"), ("🤖 Model", "cmd:model"), ("💭 Reasoning", "cmd:think")],
+        [("⏰ Reminders", "cmd:reminders"), ("🧠 Memory", "cmd:memory"), ("📊 Status", "cmd:status")],
+        [("📝 System prompt", "cmd:system"), ("🔁 Tool rounds", "cmd:rounds")]]
+STOP_KB = [[("⏹ Stop", "stop")]]
+ANSWER_KB = [[("🔁 Retry", "act:retry"), ("↩️ Undo", "act:undo")]]
 COMMANDS = [
     ("new", "start a new session (the current one is kept for /resume)"),
     ("resume", "list recent sessions, or /resume N to switch"),
-    ("clear", "clear the current session (messages and its memory)"),
+    ("clear", "clear the current session, after a confirm button (/clear now skips it)"),
     ("retry", "regenerate the last reply"),
     ("undo", "remove the last exchange"),
     ("stop", "stop the reply being generated"),
     ("memory", "show what the bot remembers (observations)"),
     ("compact", "compress the conversation into memory now"),
-    ("forget", "wipe the observation memory"),
-    ("think", "toggle reasoning: /think on|off"),
-    ("model", "show or switch the model"),
-    ("system", "show, set (/system <text>) or reset (/system reset) the system prompt"),
-    ("tools", "show or switch tools: /tools on|off NAME, /tools all|none|default"),
-    ("rounds", "tool rounds per reply: /rounds N or /rounds default"),
-    ("reminders", "list reminders and scheduled tasks, with cancel buttons"),
+    ("forget", "wipe the observation memory, after a confirm button"),
+    ("think", "reasoning on/off (buttons; or /think on|off)"),
+    ("model", "pick the model (buttons)"),
+    ("system", "show the system prompt, with Change / Reset buttons (or /system <text>)"),
+    ("tools", "switch tools on/off (buttons; or /tools on|off NAME, all|none|default)"),
+    ("rounds", "tool rounds per reply (buttons; or /rounds N, /rounds default)"),
+    ("reminders", "reminders and scheduled tasks, tap to cancel"),
     ("status", "session, memory and server status"),
-    ("help", "show the commands"),
+    ("help", "the commands and a button menu"),
 ]
 
 
@@ -96,6 +105,15 @@ def visible(text):
     """Content without <think> blocks (servers without a reasoning parser leave them in); an unclosed one hides the rest."""
     text = re.sub(r"<think>.*?</think>\s*", "", text, flags=re.S)
     return text.split("<think>", 1)[0] if "<think>" in text else text
+
+
+def kb(rows):
+    """Inline keyboard from rows of (label, callback data); empty rows are skipped."""
+    return {"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in row] for row in rows if row]}
+
+
+def mark(on, label):
+    return f"✅ {label}" if on else label
 
 
 def log(*a):
@@ -173,7 +191,10 @@ class Gateway:
             self.web_tools = LocalTools(os.path.realpath(d), e("LIQUINE_TG_NODE", "node"), timeout, log)
         self.tools_default = [x for x in e("LIQUINE_TG_TOOLS", "web_search,web_fetch,reminder").replace(" ", "").split(",")
                               if x]
-        self.max_rounds = max(1, min(MAX_ROUNDS_CAP, int(e("LIQUINE_TG_MAX_ROUNDS", "6"))))
+        self.max_rounds = max(1, min(MAX_ROUNDS_CAP, int(e("LIQUINE_TG_MAX_ROUNDS", "50"))))
+        self.turn_chars = int(e("LIQUINE_TG_TURN_TOOL_CHARS", "120000"))
+        self.last_answer = {}   # chat -> message id of the newest answer (the one with Retry/Undo buttons)
+        self.awaiting = {}      # chat -> (what, prompt message id): a ForceReply question waiting for its answer
         self.tool_chars = int(e("LIQUINE_TG_TOOL_CHARS", "12000"))
         self.reminders = Reminders(self.store, self.fire_reminder, int(e("LIQUINE_TG_MIN_REPEAT", "5")),
                                    int(e("LIQUINE_TG_MAX_REMINDERS", "50")), log)
@@ -185,13 +206,34 @@ class Gateway:
         """One memory (Observer/Reflector) call: reasoning off, low temperature."""
         return self.llm.chat(messages, think=False, temperature=0.3, max_tokens=3000)["content"]
 
-    def send(self, chat_id, text, md=True, edit=None, **kw):
+    def send(self, chat_id, text, md=True, edit=None, buttons=None, **kw):
         """Send (or edit message `edit` into) `text`, split at Telegram's limit; MarkdownV2 with a plain-text
-        fallback when Telegram rejects the markup. Returns the id of the last message."""
-        mid = None
-        for i, piece in enumerate(tgformat.split(text or "(empty)")):
-            mid = self._send_piece(chat_id, piece, edit if i == 0 else None, md, **kw)
+        fallback when Telegram rejects the markup. `buttons` (rows of (label, callback data)) go on the last piece.
+        Returns the id of the last message."""
+        mid, pieces = None, tgformat.split(text or "(empty)")
+        for i, piece in enumerate(pieces):
+            extra = {"reply_markup": kb(buttons)} if buttons and i == len(pieces) - 1 else {}
+            mid = self._send_piece(chat_id, piece, edit if i == 0 else None, md, **kw, **extra)
         return mid
+
+    def panel(self, chat_id, text, buttons, edit=None):
+        """A message with inline buttons; with `edit`, the tapped message is updated in place."""
+        if not edit:
+            return self.send(chat_id, text, md=False, buttons=buttons)
+        extra = {"reply_markup": kb(buttons)} if buttons else {}
+        try:
+            self.tg("editMessageText", chat_id=chat_id, message_id=edit, text=text[:4000], **extra)
+        except TGError as err:
+            if "not modified" not in err.desc:
+                raise
+        return edit
+
+    def strip_buttons(self, chat_id, mid):
+        if mid:
+            try:
+                self.tg("editMessageReplyMarkup", chat_id=chat_id, message_id=mid)
+            except TGError:
+                pass
 
     def _send_piece(self, chat_id, piece, target, md, **kw):
         if md:
@@ -273,9 +315,20 @@ class Gateway:
                     traceback.print_exc()
 
     def dispatch(self, u):
-        if "callback_query" in u:
+        if "callback_query" in u:  # a button: acknowledged at once (the spinner stops), acted on in the chat's queue
             cq = u["callback_query"]
-            if self.authorized(cq["from"]["id"]) and cq.get("message"):
+            ok = self.authorized(cq["from"]["id"]) and cq.get("message")
+            toast = None if ok else "Not allowed"
+            if ok and cq.get("data") == "stop":  # like /stop: right away, not behind the running reply
+                ev = self.cancels.get(cq["message"]["chat"]["id"])
+                toast = "Stopping…" if ev and not ev.is_set() else "Nothing is running"
+                if ev:
+                    ev.set()
+            try:
+                self.tg("answerCallbackQuery", callback_query_id=cq["id"], **({"text": toast} if toast else {}))
+            except TGError:
+                pass
+            if ok and cq.get("data") != "stop":
                 self.enqueue(cq["message"]["chat"]["id"], u)
             return
         msg = u.get("message")
@@ -347,24 +400,17 @@ class Gateway:
             self.store.add(sid, "assistant", u["_note"])
             return
         if "callback_query" in u:
-            cq = u["callback_query"]
-            self.tg("answerCallbackQuery", callback_query_id=cq["id"])
-            kind, _, val = (cq.get("data") or "").partition(":")
-            if kind == "resume":
-                self.resume(chat_id, int(val))
-            elif kind == "tool":
-                _, s = self.settings(chat_id)
-                cur = list(s["tools"])
-                self.store.set_setting(chat_id, "tools", [n for n in cur if n != val] if val in cur else cur + [val])
-                self.tools_menu(chat_id, edit=cq["message"]["message_id"])
-            elif kind == "rm":
-                self.reminders.cancel(chat_id, int(val))
-                self.reminders_menu(chat_id, edit=cq["message"]["message_id"])
-            return
+            return self.button(chat_id, u["callback_query"])
         msg = u["message"]
         text = msg.get("text") or msg.get("caption") or ""
         if self.me and self.me.get("username"):
             text = text.replace("@" + self.me["username"], "").strip()
+        aw = self.awaiting.pop(chat_id, None)
+        if aw and text and not text.startswith("/") and \
+                ((msg.get("reply_to_message") or {}).get("message_id") == aw[1] or msg["chat"]["type"] == "private"):
+            if aw[0] == "system":  # the answer to "✏️ Change" (a ForceReply question)
+                self.store.set_setting(chat_id, "system", text)
+                return self.system_menu(chat_id, note="✅ System prompt set.")
         cmd, arg = self.command(text)
         if cmd:
             fn = getattr(self, "cmd_" + cmd, None)
@@ -419,10 +465,11 @@ class Gateway:
             pass
         threading.Thread(target=typing, daemon=True).start()
         ui = {"header": header, "steps": [], "preview": None, "last": 0.0, "hold": 0.0}
-        turn, seen, rounds, content, info = [], {}, 0, "", {}
+        turn, seen, rounds, content, info, spent = [], {}, 0, "", {}, 0
         try:
             while True:
-                final = rounds >= s["rounds"] or not tools
+                # the model must answer once the rounds or the reply's tool-output budget are used up
+                final = rounds >= s["rounds"] or not tools or spent >= self.turn_chars
                 req = msgs + [{"role": "user", "content": LAST_ROUND}] if final and rounds else msgs
                 content, info = self.stream_round(chat_id, ui, req, s["think"], model, None if final else tools, cancel)
                 calls = info.get("tool_calls") or []
@@ -441,6 +488,7 @@ class Gateway:
                     if len(result) > self.tool_chars:
                         result = result[:self.tool_chars] + f"\n[... cut: {len(result)} chars in all]"
                     ui["steps"][-1][1] = "⚠️" if result.startswith("error") else "✓"
+                    spent += len(result)
                     msgs.append({"role": "tool", "tool_call_id": c["id"], "content": result})
                     pair.append(("tool", result, {"tool_call_id": c["id"], "name": name}))
                     log(f"chat {chat_id} round {rounds}: {name} {raw[:120]} -> {len(result)} chars"
@@ -466,13 +514,17 @@ class Gateway:
             answer = (answer + "\n\n*(stopped)*") if answer else "*(stopped)*"
         elif info.get("finish") == "length":
             answer = (answer or "(the reply ran out of tokens while reasoning)") + "\n\n*(cut off: token limit)*"
-        if content.strip():
+        stored = bool(content.strip())
+        if stored:
             for role, text, extra in turn:
                 self.store.add(sid, role, text, extra=extra)
             self.store.add(sid, "assistant", content.strip())
         used = collections.Counter(c["function"]["name"] for _, _, x in turn for c in x.get("tool_calls", []))
         foot = ("\n\n🔧 " + " · ".join(f"{n} ×{k}" if k > 1 else n for n, k in used.items())) if used else ""
-        self.send(chat_id, (header + "\n\n" if header else "") + (answer or "(no answer)") + foot, edit=ui["preview"])
+        self.strip_buttons(chat_id, self.last_answer.pop(chat_id, None))  # Retry/Undo only on the newest answer
+        mid = self.send(chat_id, (header + "\n\n" if header else "") + (answer or "(no answer)") + foot,
+                        edit=ui["preview"], buttons=ANSWER_KB)
+        self.last_answer[chat_id] = mid
         self.compress(chat_id, sid)
 
     def system_prompt(self, system, names):
@@ -503,13 +555,15 @@ class Gateway:
         now = time.time()
         if now < ui["hold"] or (not force and now - ui["last"] <= 1.0):
             return
-        parts = [ui["header"]] if ui["header"] else []
-        if ui["steps"]:
-            parts.append("\n".join(f"{label} {mark}" for label, mark in ui["steps"]))
+        parts = [ui["header"][:300]] if ui["header"] else []
+        if ui["steps"]:  # the newest steps only: a 50-round loop must still fit one message
+            shown = ui["steps"][-8:]
+            more = [f"… {len(ui['steps']) - len(shown)} earlier steps"] if len(ui["steps"]) > len(shown) else []
+            parts.append("\n".join(more + [f"{label} {m}" for label, m in shown]))
         body = visible(content).strip()
-        parts.append((body[:3500] + " ▌") if body else ("💭 thinking…" if not ui["steps"] else "▌"))
+        parts.append((body[:3000] + " ▌") if body else ("💭 thinking…" if not ui["steps"] else "▌"))
         try:
-            ui["preview"] = self._send1(chat_id, "\n\n".join(parts), ui["preview"])
+            ui["preview"] = self._send1(chat_id, "\n\n".join(parts), ui["preview"], reply_markup=kb(STOP_KB))
         except TGError as err:
             if "not modified" not in err.desc:
                 ui["hold"] = now + (err.retry_after or 2)
@@ -571,17 +625,85 @@ class Gateway:
             return [f"error: {err}"]
 
     def fire_reminder(self, chat_id, r, late=False):
-        """Called by the scheduler thread. A reminder goes out at once (and is noted in the session through the chat's
-        queue, so never inside a running turn); a task is queued as a turn of its own."""
+        """Called by the scheduler thread. A reminder goes out at once, with snooze buttons (and is noted in the
+        session through the chat's queue, so never inside a running turn); a task is queued as a turn of its own."""
         rid, _chat, text, due, cron, task = r[:6]
         note = f" (was due {fmt_time(due)}; I was offline)" if late else ""
         if task:
             return self.enqueue(chat_id, {"_task": text, "_rid": rid, "_late": note})
-        self.send(chat_id, f"⏰ {text}{note}" + (f"\n\nRepeats ({cron}): /reminders to manage" if cron else ""), md=False)
+        rows = [[("😴 10 min", f"snooze:{rid},10"), ("😴 1 hour", f"snooze:{rid},60")],
+                [("🛑 Stop repeating", f"unrepeat:{rid}")] if cron else []]
+        self.send(chat_id, f"⏰ {text}{note}" + (f"\n\nRepeats ({cron})." if cron else ""), md=False, buttons=rows)
         self.enqueue(chat_id, {"_note": f"⏰ Reminder sent: {text}"})
 
+    # ---- buttons --------------------------------------------------------------------------------------------
+    def button(self, chat_id, cq):
+        """A tapped inline button (acknowledged in dispatch). Menus update in place; ⏹ Stop never gets here."""
+        mid = cq["message"]["message_id"]
+        kind, _, val = (cq.get("data") or "").partition(":")
+        if kind == "cmd" and val in {c for c, _ in COMMANDS}:
+            return getattr(self, "cmd_" + val)(chat_id, "")
+        if kind == "resume":
+            return self.resume(chat_id, int(val))
+        if kind == "act":  # 🔁 Retry / ↩️ Undo under the newest answer
+            if mid != self.last_answer.get(chat_id):
+                self.strip_buttons(chat_id, mid)
+                return self.send(chat_id, "Only the newest reply can be retried or undone.", md=False)
+            return (self.cmd_retry if val == "retry" else self.cmd_undo)(chat_id, "")
+        if kind == "tool":
+            _, s = self.settings(chat_id)
+            cur = list(s["tools"])
+            self.store.set_setting(chat_id, "tools", [n for n in cur if n != val] if val in cur else cur + [val])
+            return self.tools_menu(chat_id, edit=mid)
+        if kind == "tools":
+            return self.cmd_tools(chat_id, val, edit=mid)
+        if kind == "think":
+            self.store.set_setting(chat_id, "think", val == "on")
+            return self.think_menu(chat_id, edit=mid)
+        if kind == "model":
+            return self.cmd_model(chat_id, val, edit=mid)
+        if kind == "rounds":
+            return self.cmd_rounds(chat_id, val, edit=mid)
+        if kind == "sys":
+            if val == "reset":
+                self.store.set_setting(chat_id, "system", None)
+                return self.system_menu(chat_id, note="↩️ System prompt reset to the default.")
+            if val == "edit":  # ForceReply: the user's client opens a reply to this question
+                q = self.tg("sendMessage", chat_id=chat_id, text="✏️ Send the new system prompt as a reply to this message.",
+                            reply_markup={"force_reply": True, "input_field_placeholder": "You are …"})
+                self.awaiting[chat_id] = ("system", q["message_id"])
+            return None
+        if kind in ("clear", "forget"):  # confirmations
+            if val != "yes":
+                return self.panel(chat_id, "Kept as it is.", None, edit=mid)
+            return self.panel(chat_id, self.do_clear(chat_id) if kind == "clear" else self.do_forget(chat_id), None,
+                              edit=mid)
+        if kind == "rm":
+            self.reminders.cancel(chat_id, int(val))
+            return self.reminders_menu(chat_id, edit=mid)
+        if kind in ("snooze", "unrepeat"):
+            text = cq["message"].get("text", "")
+            if kind == "unrepeat":
+                note = "🛑 Won't repeat any more." if self.reminders.cancel(chat_id, int(val)) else "(already cancelled)"
+            else:
+                rid, minutes = (int(x) for x in val.split(","))
+                due = self.reminders.snooze(chat_id, rid, minutes)
+                note = f"😴 Snoozed until {fmt_time(due)}." if due else "(that reminder is gone)"
+            return self.panel(chat_id, f"{text}\n\n{note}", None, edit=mid)
+        return None
+
     # ---- commands -------------------------------------------------------------------------------------------
-    def cmd_tools(self, chat_id, arg):
+    def cmd_start(self, chat_id, arg):
+        self.send(chat_id, "Hi! Just talk to me, or send a photo. The buttons open the settings.\n\n" + self.help_text(),
+                  md=False, buttons=MENU)
+
+    def cmd_help(self, chat_id, arg):
+        self.send(chat_id, self.help_text(), md=False, buttons=MENU)
+
+    def help_text(self):
+        return "\n".join(f"/{c} - {d}" for c, d in COMMANDS)
+
+    def cmd_tools(self, chat_id, arg, edit=None):
         _, s = self.settings(chat_id)
         avail = self.all_tools()
         words = arg.split()
@@ -602,93 +724,92 @@ class Gateway:
             else:
                 return self.send(chat_id, "Usage: /tools, /tools on|off NAME..., /tools all|none|default", md=False)
             self.store.set_setting(chat_id, "tools", new)
-        self.tools_menu(chat_id)
+        return self.tools_menu(chat_id, edit=edit)
 
     def tools_menu(self, chat_id, edit=None):
         _, s = self.settings(chat_id)
         avail = self.all_tools()
-        lines, kb = [], []
+        lines, rows = [], []
         for n in dict.fromkeys(list(avail) + list(s["tools"])):
             on = n in s["tools"]
-            title = avail[n][0] if n in avail else "unavailable: the server does not list it"
+            title = avail[n][0] if n in avail else "unavailable: not offered right now"
             lines.append(f"{'✅' if on else '▫️'} {n}: {title}")
             if n in avail:
-                kb.append([{"text": f"{'✅' if on else '▫️'} {n}", "callback_data": f"tool:{n}"}])
+                rows.append([(f"{'✅' if on else '▫️'} {n}", f"tool:{n}")])
+        rows.append([("All", "tools:all"), ("None", "tools:none"), ("Default", "tools:default")])
         err = f"\n⚠️ web tools unavailable: {self.web_tools.error}" if self.web_tools.error else ""
         if s["model"] in self.llm.no_tools:
             err += f"\n⚠️ the server refused tool calling for {s['model']}: {self.llm.no_tools[s['model']]}"
-        text = (f"Tools for this chat ({s['rounds']} rounds per reply; tap to switch):\n" + "\n".join(lines) + err)
-        kw = {"reply_markup": {"inline_keyboard": kb}}
-        if edit:
-            try:
-                self.tg("editMessageText", chat_id=chat_id, message_id=edit, text=text, **kw)
-            except TGError as err:
-                if "not modified" not in err.desc:
-                    raise
-        else:
-            self.tg("sendMessage", chat_id=chat_id, text=text, **kw)
+        return self.panel(chat_id, f"🧰 Tools for this chat ({s['rounds']} rounds per reply; tap to switch):\n"
+                          + "\n".join(lines) + err, rows, edit=edit)
 
-    def cmd_rounds(self, chat_id, arg):
-        _, s = self.settings(chat_id)
+    def cmd_rounds(self, chat_id, arg, edit=None):
         a = arg.strip().lower()
-        if not a:
-            return self.send(chat_id, f"Up to {s['rounds']} tool rounds per reply (default {self.max_rounds}).", md=False)
         if a == "default":
             self.store.set_setting(chat_id, "rounds", None)
         elif a.isdigit() and 1 <= int(a) <= MAX_ROUNDS_CAP:
             self.store.set_setting(chat_id, "rounds", int(a))
-        else:
+        elif a:
             return self.send(chat_id, f"Usage: /rounds N (1-{MAX_ROUNDS_CAP}) or /rounds default", md=False)
-        self.send(chat_id, f"Up to {self.settings(chat_id)[1]['rounds']} tool rounds per reply.", md=False)
+        _, s = self.settings(chat_id)
+        custom = "rounds" in self.store.chat(chat_id)[1]
+        presets = sorted(set(ROUND_PRESETS) | {s["rounds"]})
+        rows = [[(mark(custom and n == s["rounds"], str(n)), f"rounds:{n}") for n in presets[i:i + 4]]
+                for i in range(0, len(presets), 4)]
+        rows.append([(mark(not custom, f"Default ({self.max_rounds})"), "rounds:default")])
+        return self.panel(chat_id, f"🔁 Up to {s['rounds']} tool rounds per reply. After that, or once the reply has "
+                          f"gathered {self.turn_chars // 1000}k characters of tool output, the model answers with what "
+                          "it has.", rows, edit=edit)
 
     def cmd_reminders(self, chat_id, arg):
         a = arg.split()
         if len(a) == 2 and a[0].lower() == "cancel" and a[1].lstrip("#").isdigit():
             ok = self.reminders.cancel(chat_id, int(a[1].lstrip("#")))
             return self.send(chat_id, "Cancelled." if ok else "No such reminder.", md=False)
-        self.reminders_menu(chat_id)
+        return self.reminders_menu(chat_id)
 
     def reminders_menu(self, chat_id, edit=None):
         rows = self.reminders.active(chat_id)
-        text = ("Reminders (tap to cancel):\n" + "\n".join(self.reminders.describe(r) for r in rows)) if rows else \
-            "No reminders. Ask me, e.g. “remind me in 20 minutes to stretch”."
-        kw = {"reply_markup": {"inline_keyboard": [[{"text": f"❌ #{r[0]} {r[2][:40]}", "callback_data": f"rm:{r[0]}"}]
-                                                   for r in rows]}} if rows else {}
-        if edit:
-            try:
-                self.tg("editMessageText", chat_id=chat_id, message_id=edit, text=text, **kw)
-            except TGError as err:
-                if "not modified" not in err.desc:
-                    raise
-        else:
-            self.tg("sendMessage", chat_id=chat_id, text=text, **kw)
-
-    def cmd_start(self, chat_id, arg):
-        self.send(chat_id, "Hi! Just talk to me, or send a photo.\n\n" + self.help_text())
-
-    def cmd_help(self, chat_id, arg):
-        self.send(chat_id, self.help_text())
-
-    def help_text(self):
-        return "\n".join(f"/{c} - {d}" for c, d in COMMANDS)
+        text = ("⏰ Reminders (tap one to cancel):\n" + "\n".join(self.reminders.describe(r) for r in rows)) if rows else \
+            "⏰ No reminders. Ask me, e.g. “remind me in 20 minutes to stretch” or “every weekday at 8 send me the news”."
+        return self.panel(chat_id, text, [[(f"❌ #{r[0]} {r[2][:40]}", f"rm:{r[0]}")] for r in rows], edit=edit)
 
     def cmd_new(self, chat_id, arg):
+        old, _ = self.settings(chat_id)
+        had = self.store.one("SELECT COUNT(*) FROM messages WHERE session_id=?", old)[0]
         sid = self.store.new_session(chat_id)
+        self.strip_buttons(chat_id, self.last_answer.pop(chat_id, None))
         note = " Memory carries over (chat scope)." if self.mem.scope == "chat" else ""
-        self.send(chat_id, f"🆕 New session #{sid}.{note} /resume to go back to an earlier one.", md=False)
+        self.send(chat_id, f"🆕 New session #{sid}.{note}", md=False,
+                  buttons=[[(f"↩️ Back to #{old}", f"resume:{old}"), ("📂 All sessions", "cmd:resume")]] if had else None)
 
     def cmd_clear(self, chat_id, arg):
+        if arg.lower() in ("now", "yes", "y"):
+            return self.send(chat_id, self.do_clear(chat_id), md=False)
+        sid, _ = self.settings(chat_id)
+        n = self.store.one("SELECT COUNT(*) FROM messages WHERE session_id=?", sid)[0]
+        what = " and its memory" if self.mem.scope == "session" else ""
+        return self.panel(chat_id, f"Clear session #{sid} ({n} messages{what})? This can't be undone.",
+                          [[("🧹 Clear", "clear:yes"), ("Cancel", "clear:no")]])
+
+    def do_clear(self, chat_id):
         sid, _ = self.settings(chat_id)
         self.store.delete_session_messages(sid)
         if self.mem.scope == "session":
             self.mem.forget(chat_id, sid)
-        self.send(chat_id, f"🧹 Session #{sid} cleared.", md=False)
+        self.strip_buttons(chat_id, self.last_answer.pop(chat_id, None))
+        return f"🧹 Session #{sid} cleared."
 
     def cmd_forget(self, chat_id, arg):
+        if arg.lower() in ("now", "yes", "y"):
+            return self.send(chat_id, self.do_forget(chat_id), md=False)
+        return self.panel(chat_id, "Wipe the observation memory? Recent messages stay in context (Clear drops them too).",
+                          [[("🗑 Forget", "forget:yes"), ("Cancel", "forget:no")]])
+
+    def do_forget(self, chat_id):
         sid, _ = self.settings(chat_id)
         self.mem.forget(chat_id, sid)
-        self.send(chat_id, "🧠 Observation memory wiped (recent messages are still in context; /clear drops them too).",
-                  md=False)
+        return "🧠 Observation memory wiped (recent messages are still in context; /clear drops them too)."
 
     def cmd_resume(self, chat_id, arg):
         cur, _ = self.settings(chat_id)
@@ -702,23 +823,24 @@ class Gateway:
             return self.resume(chat_id, sid) if sid else self.send(chat_id, "No such session.", md=False)
         if not rows:
             return self.send(chat_id, "No sessions yet.", md=False)
-        lines, kb = [], []
+        lines, kbd = [], []
         for i, (sid, title, upd, n) in enumerate(rows, 1):
             when = time.strftime("%d %b %H:%M", time.localtime(upd))
-            mark = " (current)" if sid == cur else ""
-            lines.append(f"{i}. #{sid} {title or '(empty)'} - {n} msgs, {when}{mark}")
-            kb.append([{"text": f"{i}. {(title or '(empty)')[:40]}", "callback_data": f"resume:{sid}"}])
-        self.tg("sendMessage", chat_id=chat_id, text="Recent sessions:\n" + "\n".join(lines),
-                reply_markup={"inline_keyboard": kb})
+            cur_mark = " (current)" if sid == cur else ""
+            lines.append(f"{i}. #{sid} {title or '(empty)'} - {n} msgs, {when}{cur_mark}")
+            kbd.append([(f"{'▶️ ' if sid == cur else ''}{i}. {(title or '(empty)')[:40]}", f"resume:{sid}")])
+        kbd.append([("🆕 New session", "cmd:new")])
+        return self.panel(chat_id, "📂 Recent sessions:\n" + "\n".join(lines), kbd)
 
     def resume(self, chat_id, sid):
         if not self.store.switch(chat_id, sid):
             return self.send(chat_id, "No such session.", md=False)
+        self.strip_buttons(chat_id, self.last_answer.pop(chat_id, None))
         rows = self.store.messages(sid)
         title = self.store.one("SELECT title FROM sessions WHERE id=?", sid)[0] or "(empty)"
         last = next((r[2] for r in reversed(rows) if r[1] == "assistant" and r[2] and not r[5]), None)
         tail = f"\n\nLast reply:\n{last[:400]}{'…' if len(last) > 400 else ''}" if last else ""
-        self.send(chat_id, f"↩️ Resumed #{sid}: {title} ({len(rows)} messages){tail}", md=False)
+        return self.send(chat_id, f"↩️ Resumed #{sid}: {title} ({len(rows)} messages){tail}", md=False)
 
     def _last_user(self, sid):
         rows = self.store.messages(sid, self.store.observed_upto(sid))
@@ -730,7 +852,7 @@ class Gateway:
         if not u:
             return self.send(chat_id, "Nothing to retry.", md=False)
         self.store.drop_from(sid, u[0] + 1)
-        self.generate(chat_id)
+        return self.generate(chat_id)
 
     def cmd_undo(self, chat_id, arg):
         sid, _ = self.settings(chat_id)
@@ -738,7 +860,8 @@ class Gateway:
         if not u:
             return self.send(chat_id, "Nothing to undo (older messages are already in memory).", md=False)
         self.store.drop_from(sid, u[0])
-        self.send(chat_id, f"↩️ Removed: “{u[2][:80]}” and its reply.", md=False)
+        self.strip_buttons(chat_id, self.last_answer.pop(chat_id, None))
+        return self.send(chat_id, f"↩️ Removed: “{u[2][:80]}” and its reply.", md=False)
 
     def cmd_stop(self, chat_id, arg):  # only reached when queued behind nothing; dispatch() handles the live case
         self.send(chat_id, "Nothing is running.", md=False)
@@ -749,8 +872,10 @@ class Gateway:
         st = self.mem.stats(chat_id, sid)
         head = (f"🧠 Memory ({st['scope']} scope): {st['observation_tokens']} tokens of observations, "
                 f"{st['observed']} messages observed, {st['in_context']} in context (~{st['context_tokens']} tokens).")
-        self.send(chat_id, head + "\n\n" + (obs or "(no observations yet: they start once the conversation passes "
-                                                   f"~{self.mem.observe_at} tokens, or with /compact)"), md=False)
+        body = obs or (f"(no observations yet: they start once the conversation passes ~{self.mem.observe_at} tokens, "
+                       "or with Compact now)")
+        self.send(chat_id, head + "\n\n" + body, md=False,
+                  buttons=[[("🧠 Compact now", "cmd:compact"), ("🗑 Forget…", "cmd:forget")]])
 
     def cmd_compact(self, chat_id, arg):
         sid, _ = self.settings(chat_id)
@@ -759,12 +884,19 @@ class Gateway:
         self.send(chat_id, "🧠 " + ("; ".join(rep) if rep else "nothing to compress yet") + ". /memory shows it.", md=False)
 
     def cmd_think(self, chat_id, arg):
-        _, s = self.settings(chat_id)
-        on = {"on": True, "off": False}.get(arg.lower(), not s["think"])
-        self.store.set_setting(chat_id, "think", on)
-        self.send(chat_id, f"💭 Reasoning {'on' if on else 'off'}.", md=False)
+        if arg.lower() in ("on", "off"):
+            self.store.set_setting(chat_id, "think", arg.lower() == "on")
+        elif arg:
+            return self.send(chat_id, "Usage: /think, /think on, /think off", md=False)
+        return self.think_menu(chat_id)
 
-    def cmd_model(self, chat_id, arg):
+    def think_menu(self, chat_id, edit=None):
+        on = self.settings(chat_id)[1]["think"]
+        return self.panel(chat_id, f"💭 Reasoning is {'on' if on else 'off'}"
+                          f"{': the model thinks before it answers (slower, better on hard questions)' if on else '.'}",
+                          [[(mark(on, "On"), "think:on"), (mark(not on, "Off"), "think:off")]], edit=edit)
+
+    def cmd_model(self, chat_id, arg, edit=None):
         _, s = self.settings(chat_id)
         try:
             models = self.llm.models()
@@ -774,16 +906,25 @@ class Gateway:
             if arg not in models:
                 return self.send(chat_id, f"Unknown model. Available: {', '.join(models)}", md=False)
             self.store.set_setting(chat_id, "model", arg)
-            return self.send(chat_id, f"Model: {arg}", md=False)
-        vl = f" (images go to {self.vl_model})" if self.vl_model else ""
-        self.send(chat_id, f"Model: {s['model']}{vl}\nAvailable: {', '.join(models)}", md=False)
+            s["model"] = arg
+        vl = f"\nImages go to {self.vl_model}." if self.vl_model else ""
+        rows = [[(mark(m == s["model"], m), f"model:{m}")] for m in models if len(f"model:{m}".encode()) <= 64]
+        return self.panel(chat_id, f"🤖 Model: {s['model']}{vl}\nAvailable: {', '.join(models)}", rows, edit=edit)
 
     def cmd_system(self, chat_id, arg):
-        _, s = self.settings(chat_id)
-        if not arg:
-            return self.send(chat_id, f"System prompt:\n{s['system']}", md=False)
-        self.store.set_setting(chat_id, "system", None if arg.lower() == "reset" else arg)
-        self.send(chat_id, "System prompt reset." if arg.lower() == "reset" else "System prompt set.", md=False)
+        if arg:
+            reset = arg.lower() == "reset"
+            self.store.set_setting(chat_id, "system", None if reset else arg)
+            return self.system_menu(chat_id, note="↩️ System prompt reset to the default." if reset else
+                                    "✅ System prompt set.")
+        return self.system_menu(chat_id)
+
+    def system_menu(self, chat_id, note=""):
+        s = self.settings(chat_id)[1]
+        default = s["system"] == self.system_default
+        return self.send(chat_id, (note + "\n\n" if note else "") +
+                         f"📝 System prompt{' (default)' if default else ''}:\n{s['system']}", md=False,
+                         buttons=[[("✏️ Change", "sys:edit")] + ([] if default else [("↩️ Reset to default", "sys:reset")])])
 
     def cmd_status(self, chat_id, arg):
         sid, s = self.settings(chat_id)
@@ -798,7 +939,8 @@ class Gateway:
                             f"Model: {s['model']}, reasoning {'on' if s['think'] else 'off'}\n"
                             f"Tools: {', '.join(s['tools']) or 'none'} (up to {s['rounds']} rounds); "
                             f"{len(self.reminders.active(chat_id))} reminders\nServer: {self.llm.base} {server}"),
-                  md=False)
+                  md=False, buttons=[[("🤖 Model", "cmd:model"), ("🧰 Tools", "cmd:tools"), ("💭 Reasoning", "cmd:think")],
+                                     [("🧠 Memory", "cmd:memory"), ("⏰ Reminders", "cmd:reminders")]])
 
 
 def main():
