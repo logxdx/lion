@@ -11,9 +11,13 @@ retried without tools, and that model stays tool-less (`no_tools`) until the gat
 import json
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 
 OPTIONAL = ("chat_template_kwargs", "stream_options")
+# a 400 about a request field (not, say, a context overflow): only then are the OPTIONAL fields dropped
+FIELD_ERROR = re.compile(r"chat_template_kwargs|stream_options|unrecogni[sz]ed|unknown (field|param|arg)|unexpected|"
+                         r"extra (inputs|fields)|not permitted|additional propert|invalid (field|param|request arg)", re.I)
 
 
 class ServerError(RuntimeError):
@@ -52,7 +56,7 @@ class LLM:
         try:
             return self._open("/chat/completions", body)
         except ServerError as e:
-            if e.code == 400 and any(k in body for k in OPTIONAL):
+            if e.code == 400 and any(k in body for k in OPTIONAL) and FIELD_ERROR.search(e.msg):
                 self.extras = False
                 self.log(f"server refused a request ({e.msg[:150]}); retrying without {', '.join(OPTIONAL)} from now on")
                 return self._post({k: v for k, v in body.items() if k not in OPTIONAL})
@@ -132,5 +136,30 @@ class LLM:
         yield "done", info
 
     def models(self):
+        return [m["id"] for m in self.model_info()]
+
+    def model_info(self):
+        """The raw /models entries (servers add fields: meta.n_ctx, max_model_len, context_length...)."""
         with self._open("/models", timeout=10) as r:
-            return [m["id"] for m in json.load(r).get("data", [])]
+            return json.load(r).get("data", [])
+
+    def context_window(self, model):
+        """The model's context size in tokens, as the server reports it, or None. /models fields first (lion and our
+        engines: meta.n_ctx; vLLM: max_model_len; OpenRouter, LM Studio: context_length), then llama-server's /props."""
+        try:
+            for m in self.model_info():
+                if m.get("id") == model:
+                    for v in ((m.get("meta") or {}).get("n_ctx"), m.get("max_model_len"), m.get("context_length"),
+                              m.get("context_window"), m.get("max_context_length")):
+                        if isinstance(v, int) and v > 0:
+                            return v
+        except Exception:
+            pass
+        try:
+            root = re.sub(r"/v1$", "", self.base)
+            with urllib.request.urlopen(f"{root}/props?model={urllib.parse.quote(model)}", timeout=5) as r:
+                j = json.load(r)
+            v = (j.get("default_generation_settings") or {}).get("n_ctx") or j.get("n_ctx")
+            return v if isinstance(v, int) and v > 0 else None
+        except Exception:
+            return None

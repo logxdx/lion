@@ -82,5 +82,71 @@ check("list", lst.count("\n") == 2 and "#1" in lst and "#4 task" in lst, lst.rep
 check("cancel", rem.tool(1, {"action": "cancel", "id": 1}) == "Cancelled reminder #1." and len(rem.active(1)) == 2)
 check("cancel is per chat", rem.tool(2, {"action": "cancel", "id": 2}).startswith("error"))
 check("other chat sees nothing", rem.tool(2, {"action": "list"}) == "No reminders.")
+# ---- long outputs to files (FileStore + read_file)
+import tempfile  # noqa: E402
+import time  # noqa: E402
+from tools import FileStore  # noqa: E402
+from compaction import compact_turn, cut_index, est_tokens, serialize  # noqa: E402
+
+root = tempfile.mkdtemp(prefix="filestore-test-")
+fs = FileStore(root, max_lines=50, max_chars=2000, wrap=300)
+small = "short result\nline 2"
+check("short output stays inline", fs.fit(1, 7, "web_fetch", small) == small)
+big = "\n".join(f"line {i}: " + "x" * 30 for i in range(1, 1001))
+out = fs.fit(1, 7, "web_fetch", big)
+path = out.rsplit("Full output: ", 1)[1].split(" - ")[0]
+check("long output: head + path", out.startswith("line 1: ") and "[Showing lines 1-" in out and os.path.isfile(path)
+      and path.startswith(os.path.join(root, "1", "s7")) and len(out) < 2300, out[-160:])
+check("the file holds everything", open(path).read() == big)
+r = fs.read(1, {"path": path, "offset": 500, "limit": 3})
+check("read_file pages", r.splitlines()[1:4] == [f"{i}: line {i}: " + "x" * 30 for i in (500, 501, 502)]
+      and "Use offset=503 to continue." in r, r[-80:])
+r = fs.read(1, {"path": os.path.relpath(path, os.path.join(root, "1")), "pattern": r"line 77\d:"})
+check("read_file pattern, relative path", r.startswith("10 matching lines") and "770: line 770:" in r, r[:80])
+r = fs.read(1, {"path": path})
+check("a default page stops at the limits", "Use offset=" in r and len(r) < 2200, r[-60:])
+check("other chat refused", fs.read(2, {"path": path}).startswith("error: no saved output"))
+check("paths outside refused", all(fs.read(1, {"path": p}).startswith("error") for p in
+                                   ("/etc/passwd", "../../etc/passwd", os.path.join(root, "1", "..", "x"))))
+check("bad pattern / offset", fs.read(1, {"path": path, "pattern": "("}).startswith("error: bad pattern")
+      and fs.read(1, {"path": path, "offset": 5000}).startswith("error: offset"))
+one_line = "y" * 5000
+o = fs.fit(1, 7, "web_fetch", one_line)
+p2 = o.rsplit("Full output: ", 1)[1].split(" - ")[0]
+check("a huge single line is wrapped for paging", "of 17 (5000 characters)" in o
+      and fs.read(1, {"path": p2, "offset": 17, "limit": 1}).splitlines()[1] == "17: " + "y" * 200, o[-120:])
+old = os.path.join(root, "1", "s7", "old.txt")
+open(old, "w").write("x")
+os.utime(old, (time.time() - 40 * 86400,) * 2)
+fs.sweep()
+check("sweep drops old files", not os.path.exists(old) and os.path.exists(path))
+fs.delete_session(1, 7)
+check("delete_session", not os.path.exists(os.path.join(root, "1", "s7")))
+
+# ---- compaction of one reply (pi's split turn)
+def rnd(i, size):
+    return [{"role": "assistant", "content": "", "tool_calls": [{"id": f"c{i}", "type": "function", "function": {
+        "name": "web_search", "arguments": f'{{"query": "q{i}"}}'}}]},
+            {"role": "tool", "tool_call_id": f"c{i}", "content": f"result {i} " + "z" * size +
+             (f"\n[Full output: /tmp/f{i}.txt - read_file]" if i == 1 else "")}]
+
+
+base = [{"role": "system", "content": "sys"}, {"role": "user", "content": "find things"}]
+msgs = base + [m for i in range(6) for m in rnd(i, 4000)]
+c = cut_index(msgs, 2, 1500)
+check("cut lands on an assistant message, keeps the newest rounds", msgs[c]["role"] == "assistant" and c == len(msgs) - 4, c)
+seen = []
+new, how = compact_turn(msgs, 2, 1500, lambda m: seen.append(m) or "## Original Request\nfind things\n## Progress So Far\n- q0-q3")
+check("turn prefix summarized into one checkpoint", how == "summary" and len(new) == 2 + 1 + 4
+      and new[2]["role"] == "user" and new[2]["content"].startswith("[Checkpoint") and "/tmp/f1.txt" in new[2]["content"]
+      and new[3]["role"] == "assistant" and est_tokens(new) < est_tokens(msgs) / 2, f"{est_tokens(msgs)} -> {est_tokens(new)}")
+check("summarizer gets pi's serialized text, results cut at 2000",
+      "[Assistant tool calls]: web_search" in seen[0][1]["content"] and "more characters]" in seen[0][1]["content"]
+      and seen[0][0]["role"] == "system")
+new, how = compact_turn(msgs, 2, 2500, lambda m: 1 / 0, log=lambda *a: None)
+check("summary failure falls back to stubs", how == "stubs" and "called web_search" in new[2]["content"]
+      and "full output /tmp/f1.txt" in new[2]["content"])
+check("nothing to cut in a single round", compact_turn(base + rnd(0, 9000), 2, 100, lambda m: "x" * 50)[1] is None)
+check("serialize labels", serialize([{"role": "user", "content": "hi"}]) == "[User]: hi")
 print("ALL PASS" if not fails else f"{fails} FAILED")
 sys.exit(1 if fails else 0)

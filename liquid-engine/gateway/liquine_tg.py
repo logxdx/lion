@@ -29,10 +29,16 @@ Configuration: environment variables, or KEY=value lines in gateway/.env (or the
                            The server's tools (GET /tools: web_search, web_fetch, pdf) plus the gateway's `reminder`
   LIQUINE_TOOLS_URL        with LIQUINE_TG_WEBTOOLS=server: where /tools lives (default LIQUINE_URL without /v1)
   LIQUINE_TG_MAX_ROUNDS    tool rounds per reply before the model must answer (default 50, at most 100; /rounds)
-  LIQUINE_TG_TURN_TOOL_CHARS  tool output one reply may gather before the model must answer (default 120000
-                           characters, ~30k tokens: keeps a long loop inside the model's context)
-  LIQUINE_TG_TOOL_CHARS    a tool result is cut to this many characters (default 12000)
-  LIQUINE_TG_OLD_TOOL_CHARS  ...and to this many once its turn is over (default 2000)
+  LIQUINE_TG_INLINE_LINES / LIQUINE_TG_INLINE_CHARS  a tool output longer than this (default 200 lines / 4000
+                           characters, whichever comes first) is saved to a file; the model gets its head and the path,
+                           and reads the rest with read_file (pages, or lines matching a pattern)
+  LIQUINE_TG_FILES         where saved outputs go (default: files/ next to the database); kept LIQUINE_TG_FILE_DAYS
+                           days (default 30), and /clear deletes the session's
+  LIQUINE_TG_CONTEXT_TOKENS  the model's context window (default: what the server reports, else 32768)
+  LIQUINE_TG_RESERVE_TOKENS  auto-compaction starts when the context passes window - reserve (default 16384, at
+                           most a quarter of the window)
+  LIQUINE_TG_KEEP_RECENT_TOKENS  newest tool rounds kept verbatim when a reply itself is compacted (default 20000)
+  LIQUINE_TG_OLD_TOOL_CHARS  tool results of earlier turns are clipped to this in the context (default 2000)
   LIQUINE_TG_TOOL_TIMEOUT  seconds per server tool call (default 180)
   LIQUINE_TG_MIN_REPEAT    shortest repeat interval of a reminder, minutes (default 5)
   LIQUINE_TG_MAX_REMINDERS active reminders per chat (default 50)
@@ -54,10 +60,12 @@ import urllib.parse
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from llm import LLM  # noqa: E402
+from compaction import OVERFLOW, compact_turn, est_tokens  # noqa: E402
+from llm import LLM, ServerError  # noqa: E402
 from memory import ObservationalMemory, Store  # noqa: E402
 import tgformat  # noqa: E402
-from tools import REMINDER_DEF, LocalTools, NoTools, Reminders, ServerTools, fmt_time  # noqa: E402
+from tools import (READ_FILE_DEF, REMINDER_DEF, FileStore, LocalTools, NoTools, Reminders, ServerTools,  # noqa: E402
+                   fmt_time)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEBTOOLS_DIRS = [os.path.join(HERE, "..", "tools", "webtools"), os.path.join(HERE, "..", "..", "tools", "webtools")]
@@ -192,10 +200,15 @@ class Gateway:
         self.tools_default = [x for x in e("LIQUINE_TG_TOOLS", "web_search,web_fetch,reminder").replace(" ", "").split(",")
                               if x]
         self.max_rounds = max(1, min(MAX_ROUNDS_CAP, int(e("LIQUINE_TG_MAX_ROUNDS", "50"))))
-        self.turn_chars = int(e("LIQUINE_TG_TURN_TOOL_CHARS", "120000"))
+        self.files = FileStore(os.path.expanduser(e("LIQUINE_TG_FILES") or os.path.join(os.path.dirname(db), "files")),
+                               int(e("LIQUINE_TG_INLINE_LINES", "200")), int(e("LIQUINE_TG_INLINE_CHARS", "4000")),
+                               keep_days=int(e("LIQUINE_TG_FILE_DAYS", "30")), log=log)
+        self.ctx_override = int(e("LIQUINE_TG_CONTEXT_TOKENS", "0"))
+        self.reserve = int(e("LIQUINE_TG_RESERVE_TOKENS", "16384"))
+        self.keep_recent = int(e("LIQUINE_TG_KEEP_RECENT_TOKENS", "20000"))
+        self.ctx_cache = {}     # model -> (window tokens, when looked up)
         self.last_answer = {}   # chat -> message id of the newest answer (the one with Retry/Undo buttons)
         self.awaiting = {}      # chat -> (what, prompt message id): a ForceReply question waiting for its answer
-        self.tool_chars = int(e("LIQUINE_TG_TOOL_CHARS", "12000"))
         self.reminders = Reminders(self.store, self.fire_reminder, int(e("LIQUINE_TG_MIN_REPEAT", "5")),
                                    int(e("LIQUINE_TG_MAX_REMINDERS", "50")), log)
         self.queues, self.cancels, self.lock = {}, {}, threading.Lock()
@@ -298,6 +311,13 @@ class Gateway:
             f"{self.max_rounds} rounds per reply); web tools: {self.web_tools.where}"
             + (f" UNAVAILABLE: {self.web_tools.error}" if self.web_tools.error else ""))
         threading.Thread(target=self.reminders.run, daemon=True, name="reminders").start()
+
+        def sweep():  # saved outputs older than LIQUINE_TG_FILE_DAYS go, at start and then daily
+            while True:
+                self.files.sweep()
+                time.sleep(86400)
+        threading.Thread(target=sweep, daemon=True, name="sweep").start()
+        log(f"long tool outputs: over {self.files.max_lines} lines / {self.files.max_chars} chars go to {self.files.root}")
         log(f"@{self.me.get('username')} polling; memory scope={self.mem.scope}, db={self.store.path}")
         offset = 0
         while True:
@@ -444,11 +464,15 @@ class Gateway:
         avail = self.all_tools()
         model = s["model"]
         names = [] if model in self.llm.no_tools else [n for n in s["tools"] if n in avail and n not in exclude]
-        msgs = self.mem.context(chat_id, sid, self.system_prompt(s["system"], names))
+        system = self.system_prompt(s["system"], names)
+        msgs = self.mem.context(chat_id, sid, system)
         if isinstance(msgs[-1]["content"], list) and self.vl_model:  # images go to the vision model, without tools
             model, names = self.vl_model, []
-            msgs[0]["content"] = self.system_prompt(s["system"], [])
+            system = msgs[0]["content"] = self.system_prompt(s["system"], [])
         tools = [avail[n][1] for n in names]
+        if any(n != "reminder" for n in names):  # long outputs go to files, so read_file comes with the tools that make them
+            names, tools = names + ["read_file"], tools + [READ_FILE_DEF]
+        window = self.context_window(model)
         cancel = self.cancels[chat_id] = threading.Event()
         done = threading.Event()
 
@@ -465,13 +489,34 @@ class Gateway:
             pass
         threading.Thread(target=typing, daemon=True).start()
         ui = {"header": header, "steps": [], "preview": None, "last": 0.0, "hold": 0.0}
-        turn, seen, rounds, content, info, spent = [], {}, 0, "", {}, 0
+        turn, seen, rounds, content, info = [], {}, 0, "", {}
+        start = len(msgs)       # msgs[start:] are this reply's tool rounds
+        usage = None            # (tokens the server counted at the last call, index of the first message after it)
+        recovered, overfull = False, False
+        tool_tokens = len(json.dumps(tools)) // 4 if tools else 0
         try:
             while True:
-                # the model must answer once the rounds or the reply's tool-output budget are used up
-                final = rounds >= s["rounds"] or not tools or spent >= self.turn_chars
+                # pi's rule: compact when the context passes window - reserve, checked before every call
+                tokens = usage[0] + est_tokens(msgs[usage[1]:]) if usage else est_tokens(msgs) + tool_tokens
+                if tokens > self.compact_at(window):
+                    msgs, start, overfull = self.compact_context(chat_id, sid, system, msgs, start, window, ui,
+                                                                 measured=tokens)
+                    usage = None
+                # the model must answer once the rounds are used up, or when even compaction cannot make room
+                final = rounds >= s["rounds"] or not tools or overfull
                 req = msgs + [{"role": "user", "content": LAST_ROUND}] if final and rounds else msgs
-                content, info = self.stream_round(chat_id, ui, req, s["think"], model, None if final else tools, cancel)
+                try:
+                    content, info = self.stream_round(chat_id, ui, req, s["think"], model, None if final else tools, cancel)
+                except ServerError as err:
+                    if recovered or not OVERFLOW.search(err.msg):
+                        raise
+                    recovered, usage = True, None  # pi: one compact-and-retry after a context overflow
+                    log(f"chat {chat_id}: context overflow ({err.msg[:120]}); compacting and retrying")
+                    msgs, start, overfull = self.compact_context(chat_id, sid, system, msgs, start, window, ui, hard=True)
+                    continue
+                u = info.get("usage") or {}
+                if u.get("prompt_tokens"):
+                    usage = (u["prompt_tokens"] + (u.get("completion_tokens") or 0), len(msgs) + 1)
                 calls = info.get("tool_calls") or []
                 if final or not calls or info.get("finish") in ("cancelled", "length"):
                     break
@@ -485,10 +530,9 @@ class Gateway:
                     ui["steps"].append([self.step_label(name, raw), "…"])
                     self.preview(chat_id, ui, content, force=True)
                     result = self.run_tool(chat_id, name, raw, names, cancel, seen)
-                    if len(result) > self.tool_chars:
-                        result = result[:self.tool_chars] + f"\n[... cut: {len(result)} chars in all]"
+                    if name not in ("read_file", "reminder"):  # past the limits: the head + "Full output: PATH"
+                        result = self.files.fit(chat_id, sid, name, result)
                     ui["steps"][-1][1] = "⚠️" if result.startswith("error") else "✓"
-                    spent += len(result)
                     msgs.append({"role": "tool", "tool_call_id": c["id"], "content": result})
                     pair.append(("tool", result, {"tool_call_id": c["id"], "name": name}))
                     log(f"chat {chat_id} round {rounds}: {name} {raw[:120]} -> {len(result)} chars"
@@ -526,6 +570,55 @@ class Gateway:
                         edit=ui["preview"], buttons=ANSWER_KB)
         self.last_answer[chat_id] = mid
         self.compress(chat_id, sid)
+
+    def context_window(self, model):
+        """LIQUINE_TG_CONTEXT_TOKENS, else what the server reports for the model (looked up again after 5 min while
+        it reported nothing), else 32768."""
+        if self.ctx_override:
+            return self.ctx_override
+        w, t, known = self.ctx_cache.get(model, (None, 0.0, False))
+        if w is None or (not known and time.time() - t > 300):
+            v = self.llm.context_window(model)
+            w, known = (v, True) if v else (32768, False)
+            self.ctx_cache[model] = (w, time.time(), known)
+            log(f"context window of {model}: {w} tokens ({'from the server' if known else 'default'})")
+        return w
+
+    def compact_at(self, window):
+        return window - min(self.reserve, window // 4)
+
+    def compact_context(self, chat_id, sid, system, msgs, start, window, ui, hard=False, measured=None):
+        """Auto-compaction (pi's order): the history before this reply goes to observations (the Observer), then,
+        if the reply itself is still too big, its earlier tool rounds become one checkpoint summary.
+        `measured`: the token count that triggered it (the server's usage plus estimates); the chars/4 estimate is
+        corrected by the same offset, so the two never disagree about whether compaction is needed.
+        -> (msgs, start, still too big)."""
+        limit = self.compact_at(window) // (2 if hard else 1)
+        offset = max(0, (measured or 0) - est_tokens(msgs))
+
+        def size(m):  # the estimate, corrected to what the server counted
+            return est_tokens(m) + offset
+        before, hows = size(msgs), []
+        if est_tokens(msgs[1:start]) > 1000:
+            rep = self.compress(chat_id, sid, force=True)
+            if rep and not any(r.startswith("error") for r in rep):
+                base = self.mem.context(chat_id, sid, system)
+                msgs, start = base + msgs[start:], len(base)
+                hows.append("history to observations")
+        if (hard or size(msgs) > limit) and len(msgs) > start:
+            # after an overflow the server has proven the estimate wrong: keep only the last round
+            keep = 0 if hard else min(self.keep_recent, limit // 2)
+            msgs, how = compact_turn(msgs, start, keep, self._summarize, log)
+            if how:
+                hows.append(f"earlier rounds to a {how}")
+        after = size(msgs)
+        ui["steps"].append([f"🧠 compacted {before // 1000}k → {after // 1000}k tokens", "✓" if hows else "⚠️"])
+        log(f"chat {chat_id}: compacted {before} -> {after} tokens (window {window}): {'; '.join(hows) or 'nothing'}")
+        return msgs, start, after > limit
+
+    def _summarize(self, messages):
+        """One compaction summary call: reasoning off, low temperature."""
+        return self.llm.chat(messages, think=False, temperature=0.2, max_tokens=2000)["content"]
 
     def system_prompt(self, system, names):
         hints = [TOOL_HINTS[n] for n in names if n in TOOL_HINTS]
@@ -584,6 +677,9 @@ class Gateway:
             return f"📄 {str(a.get('file', ''))[:60]} {a.get('command', '')}".rstrip()
         if name == "reminder":
             return f"⏰ {a.get('action', '')} {str(a.get('text', ''))[:60]}".rstrip()
+        if name == "read_file":
+            what = f"/{a['pattern']}/" if a.get("pattern") else f"from line {a.get('offset') or 1}"
+            return f"📖 {os.path.basename(str(a.get('path', '')))[:50]} {str(what)[:40]}"
         return f"🔧 {name}"
 
     def run_tool(self, chat_id, name, raw, allowed, cancel, seen):
@@ -601,6 +697,8 @@ class Gateway:
             return "(this exact call was already made in this reply; its result is above: use it or change the arguments)"
         if name == "reminder":
             res = self.reminders.tool(chat_id, args)
+        elif name == "read_file":
+            res = self.files.read(chat_id, args)
         elif name == "pdf" and not str(args.get("file", "")).startswith(("http://", "https://")):
             res = "error: from Telegram, pdf only reads http(s) URLs"  # never files on the server's disk
         else:
@@ -736,6 +834,7 @@ class Gateway:
             lines.append(f"{'✅' if on else '▫️'} {n}: {title}")
             if n in avail:
                 rows.append([(f"{'✅' if on else '▫️'} {n}", f"tool:{n}")])
+        lines.append("📖 read_file: on with any other tool; reads the long outputs saved to files")
         rows.append([("All", "tools:all"), ("None", "tools:none"), ("Default", "tools:default")])
         err = f"\n⚠️ web tools unavailable: {self.web_tools.error}" if self.web_tools.error else ""
         if s["model"] in self.llm.no_tools:
@@ -757,9 +856,9 @@ class Gateway:
         rows = [[(mark(custom and n == s["rounds"], str(n)), f"rounds:{n}") for n in presets[i:i + 4]]
                 for i in range(0, len(presets), 4)]
         rows.append([(mark(not custom, f"Default ({self.max_rounds})"), "rounds:default")])
-        return self.panel(chat_id, f"🔁 Up to {s['rounds']} tool rounds per reply. After that, or once the reply has "
-                          f"gathered {self.turn_chars // 1000}k characters of tool output, the model answers with what "
-                          "it has.", rows, edit=edit)
+        return self.panel(chat_id, f"🔁 Up to {s['rounds']} tool rounds per reply; after that the model answers with what "
+                          "it has. A long reply is compacted automatically when it nears the model's context window.",
+                          rows, edit=edit)
 
     def cmd_reminders(self, chat_id, arg):
         a = arg.split()
@@ -795,6 +894,7 @@ class Gateway:
     def do_clear(self, chat_id):
         sid, _ = self.settings(chat_id)
         self.store.delete_session_messages(sid)
+        self.files.delete_session(chat_id, sid)
         if self.mem.scope == "session":
             self.mem.forget(chat_id, sid)
         self.strip_buttons(chat_id, self.last_answer.pop(chat_id, None))
@@ -933,12 +1033,15 @@ class Gateway:
             server = f"up ({', '.join(self.llm.models())})"
         except Exception as err:
             server = f"DOWN ({err})"
+        w = self.context_window(s["model"])
+        ctx = (f"\nContext: ~{est_tokens(self.mem.context(chat_id, sid, self.system_prompt(s['system'], s['tools'])))// 1000}k"
+               f" of {w // 1000}k tokens; auto-compacts above {self.compact_at(w) // 1000}k")
         self.send(chat_id, (f"Session #{sid}: {st['messages']} messages ({st['in_context']} in context, ~{st['context_tokens']} "
                             f"tokens; {st['observed']} observed)\nMemory: {st['scope']} scope, {st['observation_tokens']} "
                             f"tokens, {st['observe_calls']} observer / {st['reflect_calls']} reflector runs\n"
                             f"Model: {s['model']}, reasoning {'on' if s['think'] else 'off'}\n"
                             f"Tools: {', '.join(s['tools']) or 'none'} (up to {s['rounds']} rounds); "
-                            f"{len(self.reminders.active(chat_id))} reminders\nServer: {self.llm.base} {server}"),
+                            f"{len(self.reminders.active(chat_id))} reminders\nServer: {self.llm.base} {server}{ctx}"),
                   md=False, buttons=[[("🤖 Model", "cmd:model"), ("🧰 Tools", "cmd:tools"), ("💭 Reasoning", "cmd:think")],
                                      [("🧠 Memory", "cmd:memory"), ("⏰ Reminders", "cmd:reminders")]])
 

@@ -62,11 +62,9 @@ asks for tools, the bot runs them, appends the results and calls the model again
 step (`🔎 query ✓`, `🌐 site ✓`), and the answer ends with the tools used (`🔧 web_search ×2 · web_fetch`).
 
 - **Round cap**: at most `LIQUINE_TG_MAX_ROUNDS` (default 50, up to 100) tool rounds per reply, per chat with
-  `/rounds`.
-- **Output budget**: a reply also stops calling tools once its results add up to `LIQUINE_TG_TURN_TOOL_CHARS`
-  (default 120000 characters, about 30k tokens), so a long loop stays inside the model's context.
-- **When either limit is hit**, the model is called once more without tools and told to answer with what it has, so
-  a looping model still replies. The preview shows only the newest 8 steps.
+  `/rounds`. After the last one the model is called once more without tools and told to answer with what it has, so
+  a looping model still replies. The preview shows only the newest 8 steps. A long loop stays inside the context
+  through auto-compaction (below).
 - **Allowlist per chat**: `/tools` switches tools on and off for that chat (default `LIQUINE_TG_TOOLS`:
   `web_search,web_fetch,reminder`; `pdf` is available but off). Only the chat's tools are sent to the model, and
   a call to any other tool is refused with an error the model sees. `/tools none` makes it a plain chat bot.
@@ -74,8 +72,8 @@ step (`🔎 query ✓`, `🌐 site ✓`), and the answer ends with the tools use
   - An identical call (same tool, same arguments) runs once per reply; a repeat gets a note to use the earlier
     result.
   - Malformed JSON arguments go back to the model as an error.
-  - Results are cut to `LIQUINE_TG_TOOL_CHARS` (12000); once the turn is over they shrink to
-    `LIQUINE_TG_OLD_TOOL_CHARS` (2000) in the context.
+  - Long results go to files (below). Once a turn is over, its results shrink to `LIQUINE_TG_OLD_TOOL_CHARS` (2000)
+    in the context.
   - `pdf` only reads http(s) URLs, never files on the machine.
   - `/stop` also abandons a running tool call.
 - **Storage**: a turn is stored as user → assistant (`tool_calls`) → tool results → … → answer, and only once it
@@ -98,6 +96,54 @@ llama-server serve them), and `off` drops them.
   `LIQUINE_TG_MAX_REMINDERS` (50).
 - *Ordering*: a scheduled task runs as a turn of its chat, queued behind the reply in progress, and cannot schedule
   further reminders. A reminder is noted in the session after the running turn, so it never lands inside one.
+
+## Long outputs go to files (`tools.py`: `FileStore`, `read_file`)
+
+This works as pi's `bash`/`read` tools and pi-operator's `spill()` do.
+
+- **The limit**: a tool output longer than `LIQUINE_TG_INLINE_LINES` (200) lines or `LIQUINE_TG_INLINE_CHARS` (4000)
+  characters, whichever comes first, is saved whole to a file.
+- **What the model sees**: the head (whole lines only), then
+  `[Showing lines 1-N of T (C characters). Full output: PATH - read_file(path, offset=N+1) continues, read_file(path, pattern=...) searches it.]`
+  It reads the rest when it needs to.
+- **`read_file`** returns numbered lines: `offset`/`limit` page through the file, and a page that stops early ends
+  with `Use offset=N to continue.` With `pattern` (a case-insensitive regex) it returns only the matching lines,
+  with their numbers, each cut at 500 characters as pi's `grep` does.
+  - It comes with any other tool, can only read this chat's saved outputs, and its own results are never saved again.
+- **Long lines** (minified pages) are wrapped at 1000 characters, so line paging works on them too.
+- **Storage**: files live in `files/<chat>/s<session>/` next to the database (`LIQUINE_TG_FILES`). `/clear` deletes
+  the session's files, and a daily sweep removes files older than `LIQUINE_TG_FILE_DAYS` (30). Only the head and the
+  path are stored in the session.
+
+## Auto-compaction (`compaction.py`)
+
+This follows pi's compaction (pi-coding-agent `core/compaction`).
+
+- **When**: before every model call of a reply, the context is measured as the last call's real token usage plus a
+  4-characters-per-token estimate of what came after it. Compaction starts when that passes
+  *context window − reserve*.
+  - The window comes from the server: `meta.n_ctx` from lion and our engines, `max_model_len` from vLLM,
+    `context_length` from OpenRouter, or llama-server's `/props`. Otherwise it is `LIQUINE_TG_CONTEXT_TOKENS`
+    (32768).
+  - The reserve is `LIQUINE_TG_RESERVE_TOKENS` (16384, at most a quarter of the window). For LFM3 on lion that is
+    128k − 16k: compaction starts above 111k.
+- **What, in order**:
+  1. *History* before this reply goes to the Observer, which turns it into observations (the observational memory
+     below).
+  2. *The reply's own earlier tool rounds*, if it is still too big (pi's "split turn"), become one checkpoint
+     message, written with pi's turn-prefix prompt: original request, progress so far, context needed to continue.
+     - The newest `LIQUINE_TG_KEEP_RECENT_TOKENS` (20000) of rounds stay verbatim, and the cut is never at a tool
+       result.
+     - The paths of saved outputs are listed after the summary, so they can still be read.
+     - The summarizer sees pi's serialization (`[User]:`, `[Assistant tool calls]:`, `[Tool result]:`, results cut at
+       2000 characters).
+     - If the summary call fails, the earlier rounds become one-line stubs.
+  3. If even that cannot make room, the model answers now.
+- **Overflow recovery**: if the server still refuses with a context-size error, the reply compacts once, keeping only
+  the last round, and retries (pi's overflow recovery).
+- **Visibility**: the preview shows `🧠 compacted 98k → 31k tokens`, and `/status` shows the context used, the window
+  and the compaction point.
+- **Between replies**, nothing changes: the Observer compacts history once it passes `OM_OBSERVE_AT`.
 
 ## Working with any server (`llm.py`)
 
@@ -162,7 +208,8 @@ python3 gateway/test_gateway.py      # live: needs a running server (default lio
   - the allowlist (commands, buttons, refused calls), bad JSON, the `pdf` guard, and `/stop` mid-tool;
   - storage and replay of tool turns, `/undo`, and the Observer boundary;
   - reminders, scheduled tasks, `/reminders` and snooze;
-  - the round presets up to 100 and the output budget;
+  - the round presets up to 100; long outputs saved to files and read back with read_file; auto-compaction of a
+    12-round reply on a model with a 6k window; compact-and-retry after a context overflow;
   - every widget: menus updated in place, Retry/Undo moving to the newest answer, ⏹ Stop on the preview, the
     confirmations, and the ForceReply prompt edit;
   - a strict server that rejects the extras and `tools`.

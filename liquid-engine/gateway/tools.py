@@ -7,6 +7,10 @@
                {"plain_text_response"} | {"error"}.
   Reminders    the `reminder` tool: one-off or recurring (5-field cron) reminders and scheduled tasks per chat,
                kept in the gateway's sqlite database and fired by a scheduler thread.
+  FileStore    long tool outputs, as pi does it: past the line or character limit (whichever comes first, whole
+               lines only) the full text goes to a file and the model sees the head plus
+               "[Showing lines 1-N of T. Full output: PATH ...]"; the `read_file` tool pages through such files
+               (offset/limit, "Use offset=N to continue.") or greps them (pattern), confined to the chat's folder.
   cron_next    next time a cron expression matches (minute hour day-of-month month day-of-week, local time).
 """
 import datetime as dt
@@ -233,6 +237,143 @@ class ServerTools:
             e = j["error"]
             return "error: " + (e.get("message") if isinstance(e, dict) else str(e))
         return j.get("plain_text_response", json.dumps(j)) if isinstance(j, dict) else json.dumps(j)
+
+
+# ---------------------------------------------------------------------------------------------------- long outputs
+
+READ_FILE_DEF = {"type": "function", "function": {
+    "name": "read_file",
+    "description": (
+        "Read a file that a long tool output was saved to (such a result ends with \"Full output: PATH\"). Returns "
+        "numbered lines: offset is the first line (1-based) and limit the number of lines; a page that stops early "
+        "says which offset continues it. With pattern (a case-insensitive regex) it returns only the matching lines "
+        "with their numbers, so you can find a part and then read around it."),
+    "parameters": {"type": "object", "properties": {
+        "path": {"type": "string", "description": "the path from \"Full output: PATH\""},
+        "offset": {"type": "integer", "description": "first line to read, 1-based (default 1)"},
+        "limit": {"type": "integer", "description": "number of lines to read (default 200)"},
+        "pattern": {"type": "string", "description": "only lines matching this regex (case-insensitive)"}},
+        "required": ["path"]}}}
+
+GREP_LINE_CHARS = 500  # a matching line is cut to this many characters, as pi's grep does
+
+
+def cut_head(text, max_lines, max_chars):
+    """pi's truncateHead: the first lines that fit both limits, never a partial line (a first line that is longer
+    than max_chars by itself is cut, so something shows). -> (head, shown_lines, total_lines)."""
+    lines = text.split("\n")
+    out, size = [], 0
+    for ln in lines[:max_lines]:
+        if size + len(ln) + 1 > max_chars:
+            if not out:
+                out.append(ln[:max_chars])
+            break
+        out.append(ln)
+        size += len(ln) + 1
+    return "\n".join(out), len(out), len(lines)
+
+
+class FileStore:
+    """Per chat and session: <root>/<chat>/s<session>/<n>-<tool>.txt."""
+
+    def __init__(self, root, max_lines=200, max_chars=4000, wrap=1000, keep_days=30, log=print):
+        self.root, self.max_lines, self.max_chars, self.wrap = root, max_lines, max_chars, wrap
+        self.keep_days, self.log = keep_days, log
+        self.lock, self.n = threading.Lock(), 0
+
+    def chat_dir(self, chat_id):
+        return os.path.join(self.root, str(chat_id))
+
+    def fit(self, chat_id, sid, tool, text):
+        """The text as the model gets it: unchanged when it fits the limits, else the head and the file note."""
+        lines = text.count("\n") + 1
+        if lines <= self.max_lines and len(text) <= self.max_chars:
+            return text
+        path = self.save(chat_id, sid, tool, text)
+        body = self.read_text(path)  # what read_file will number (long lines wrapped)
+        head, shown, total = cut_head(body, self.max_lines, self.max_chars)
+        return (f"{head}\n\n[Showing lines 1-{shown} of {total} ({len(text)} characters). Full output: {path} - "
+                f"read_file(path, offset={shown + 1}) continues, read_file(path, pattern=...) searches it.]")
+
+    def save(self, chat_id, sid, tool, text):
+        with self.lock:
+            self.n += 1
+            n = self.n
+        d = os.path.join(self.chat_dir(chat_id), f"s{sid}")
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, f"{time.strftime('%Y%m%d-%H%M%S')}-{n}-{re.sub(r'[^a-z0-9_]', '', tool.lower())}.txt")
+        # very long lines (minified pages) are wrapped so that line paging works on them too
+        wrapped = "\n".join(ln[i:i + self.wrap] if ln else ln for ln in text.split("\n")
+                            for i in range(0, max(len(ln), 1), self.wrap))
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(wrapped)
+        return path
+
+    @staticmethod
+    def read_text(path):
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read()
+
+    def resolve(self, chat_id, path):
+        """A path inside this chat's folder (absolute, or relative to it), else None."""
+        base = os.path.realpath(self.chat_dir(chat_id))
+        p = os.path.realpath(path if os.path.isabs(path) else os.path.join(base, path))
+        return p if p.startswith(base + os.sep) and os.path.isfile(p) else None
+
+    def read(self, chat_id, args):
+        """The read_file tool."""
+        path = self.resolve(chat_id, str(args.get("path") or ""))
+        if not path:
+            return (f"error: no saved output at {args.get('path')!r}; read_file only reads the files named in "
+                    "\"Full output: PATH\" in this chat")
+        lines = self.read_text(path).split("\n")
+        total = len(lines)
+        try:
+            limit = max(1, int(args.get("limit") or 200))
+            offset = max(1, int(args.get("offset") or 1))
+        except (TypeError, ValueError):
+            return "error: offset and limit must be whole numbers"
+        if args.get("pattern"):
+            try:
+                rx = re.compile(str(args["pattern"]), re.I)
+            except re.error as err:
+                return f"error: bad pattern ({err})"
+            hits = [(i, ln) for i, ln in enumerate(lines, 1) if i >= offset and rx.search(ln)]
+            if not hits:
+                return f"No line of {path} ({total} lines) matches {args['pattern']!r}."
+            out = [f"{i}: {ln[:GREP_LINE_CHARS]}{' [truncated]' if len(ln) > GREP_LINE_CHARS else ''}"
+                   for i, ln in hits[:limit]]
+            body, shown, _ = cut_head("\n".join(out), self.max_lines, self.max_chars)
+            more = len(hits) - shown
+            return (f"{len(hits)} matching lines in {path} ({total} lines):\n{body}"
+                    + (f"\n\n[{more} more matches: narrow the pattern, or use offset past line "
+                       f"{hits[shown - 1][0]}.]" if more > 0 else ""))
+        if offset > total:
+            return f"error: offset {offset} is past the end ({total} lines)"
+        sel = lines[offset - 1:offset - 1 + limit]
+        numbered = "\n".join(f"{offset + i}: {ln}" for i, ln in enumerate(sel))
+        body, shown, _ = cut_head(numbered, self.max_lines, self.max_chars)
+        end = offset + shown - 1
+        note = f"\n\n[Showing lines {offset}-{end} of {total}. Use offset={end + 1} to continue.]" if end < total else ""
+        return f"{path}:\n{body}{note}"
+
+    def delete_session(self, chat_id, sid):
+        shutil.rmtree(os.path.join(self.chat_dir(chat_id), f"s{sid}"), ignore_errors=True)
+
+    def sweep(self):
+        """Delete saved outputs older than keep_days."""
+        cutoff, n = time.time() - self.keep_days * 86400, 0
+        for dirpath, _dirs, files in os.walk(self.root):
+            for f in files:
+                p = os.path.join(dirpath, f)
+                try:
+                    if os.path.getmtime(p) < cutoff:
+                        os.remove(p)
+                        n += 1
+                except OSError:
+                    pass
+        if n:
+            self.log(f"removed {n} saved outputs older than {self.keep_days} days")
 
 
 # ---------------------------------------------------------------------------------------------------- reminders

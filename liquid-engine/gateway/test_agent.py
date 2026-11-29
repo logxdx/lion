@@ -7,6 +7,7 @@ Checks tool rounds, the round cap and its final tools-off answer, repeated-call 
 replay in later turns, /undo, the Observer never cutting a turn, reminders, scheduled tasks and /reminders."""
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -35,6 +36,7 @@ class Fake:
         self.strict = False   # behave like a strict server: 400 on non-OpenAI fields and on tools
         self.rejected = []
         self.toasts = []      # answerCallbackQuery texts
+        self.overflows = 0    # requests refused for context size
 
     def push(self, **upd):
         with self.cv:
@@ -104,6 +106,9 @@ def script(body):
         return "Date: 2026-11-29\n- 🔴 10:00 User is testing the agent loop.\nCurrent task: testing.", []
     if "long-term memory" in sysmsg:
         return "Date: 2026-11-29\n- 🔴 10:00 User is testing.", []
+    if "context summarization assistant" in sysmsg:
+        return ("## Original Request\nA long test loop\n## Progress So Far\n- searched several times\n"
+                "## Context Needed to Continue\n- nothing else"), []
     tools = [t["function"]["name"] for t in body.get("tools") or []]
     users = [m for m in msgs if m["role"] == "user"]
     text = users[-1]["content"] if users else ""
@@ -112,6 +117,19 @@ def script(body):
     since = msgs[max(i for i, m in enumerate(msgs) if m["role"] == "user"):]
     results = [m for m in since if m["role"] == "tool"]
     n = len(results)
+    asked = " ".join(str(m["content"]) for m in users)
+    checkpoint = any(str(m["content"]).startswith("[Checkpoint") for m in users)
+    if "OVFLOOP" in asked and tools:
+        return ("OVF DONE after compaction", []) if checkpoint else ("", [call("web_search", {"query": f"ovf{n}"}, f"o{n}")])
+    if "COMPACTLOOP" in asked and tools:
+        return "", [call("web_search", {"query": f"cq{len(msgs)}"}, f"k{len(msgs)}")]
+    if text == "read huge":
+        if n == 0:
+            return "", [call("web_search", {"query": "huge"}, "h1")]
+        if n == 1:
+            path = re.search(r"Full output: (\S+?) - ", results[0]["content"]).group(1)
+            return "", [call("read_file", {"path": path, "pattern": "row 777:"}, "h2")]
+        return f"READ {results[-1]['content'][-60:]}", []
     if "Scheduled task" in text:
         return f"TASKOK tools={','.join(tools)}", []
     if "BIGLOOP" in text and tools:
@@ -164,8 +182,9 @@ class H(BaseHTTPRequestHandler):
         self.wfile.write(b)
 
     def do_GET(self):
-        if self.path == "/v1/models":
-            return self.reply({"data": [{"id": "lfm3"}, {"id": "lfm3-vl"}]})
+        if self.path == "/v1/models":  # context sizes as lion and liquid-server report them (meta.n_ctx)
+            return self.reply({"data": [{"id": m, "meta": {"n_ctx": n}} for m, n in
+                                        (("lfm3", 200000), ("lfm3-vl", 200000), ("tiny", 6000), ("ovf", 100000))]})
         if self.path == "/tools":
             return self.reply(TOOLDEFS)
         self.reply({}, 404)
@@ -184,6 +203,11 @@ class H(BaseHTTPRequestHandler):
                 time.sleep(6)
             if str(q.get("query", "")).startswith("big"):
                 return self.reply({"plain_text_response": "B" * 5000})
+            if q.get("query") == "huge":
+                return self.reply({"plain_text_response": "\n".join(f"row {i}: " + "h" * 40 for i in range(1, 1001))})
+            if str(q.get("query", "")).startswith(("cq", "ovf")):  # ~3900 chars: stays inline
+                return self.reply({"plain_text_response": "\n".join(f"{q['query']} part {i} " + "w" * 180
+                                                                    for i in range(20))})
             return self.reply({"plain_text_response": f"RESULT[{p['tool']}:{q.get('query') or q.get('url')}]"})
         if self.path == "/v1/chat/completions":
             if fake.strict:
@@ -192,6 +216,11 @@ class H(BaseHTTPRequestHandler):
                     fake.rejected.append(p)
                     msg = f"Unrecognized request argument supplied: {bad[0]}" if bad else "tools param requires --jinja flag"
                     return self.reply({"error": {"message": msg, "type": "invalid_request_error"}}, 400)
+            chars = sum(len(json.dumps(m)) for m in p["messages"])
+            if p.get("model") == "ovf" and chars > 8000:  # a server whose real limit is smaller than it said
+                fake.overflows += 1
+                return self.reply({"error": {"message": f"request ({chars // 4} tokens) exceeds the available context "
+                                                        "size (2000 tokens)", "type": "exceed_context_size_error"}}, 400)
             fake.llm.append(p)
             content, calls = script(p)
             if not p.get("stream"):
@@ -215,6 +244,9 @@ class H(BaseHTTPRequestHandler):
                                         "function": {"name": c["name"], "arguments": c["args"][:half]}}]})
                     ev({"tool_calls": [{"index": i, "function": {"arguments": c["args"][half:]}}]})
                 ev({}, "tool_calls" if calls else "stop")
+                usage = {"prompt_tokens": (chars + len(json.dumps(p.get("tools") or []))) // 4,
+                         "completion_tokens": (len(content) + sum(len(c["args"]) for c in calls)) // 4 + 1}
+                self.wfile.write(b"data: " + json.dumps({"choices": [], "usage": usage}).encode() + b"\n\n")
                 self.wfile.write(b"data: [DONE]\n\n")
             except (BrokenPipeError, ConnectionResetError):
                 pass
@@ -229,8 +261,7 @@ tmp = tempfile.mkdtemp(prefix="liquine-agent-test-")
 db = os.path.join(tmp, "gw.db")
 env = dict(os.environ, TELEGRAM_BOT_TOKEN="T", TELEGRAM_API_BASE=base, TELEGRAM_ALLOWED_USERS=str(USER),
            LIQUINE_URL=base + "/v1", LIQUINE_TG_DB=db, LIQUINE_TG_THINK="0", OM_OBSERVE_AT="60", OM_KEEP_TAIL="2",
-           OM_REFLECT_AT="5000", LIQUINE_TG_MAX_ROUNDS="4", LIQUINE_TG_WEBTOOLS="server",
-           LIQUINE_TG_TURN_TOOL_CHARS="12000")
+           OM_REFLECT_AT="5000", LIQUINE_TG_MAX_ROUNDS="4", LIQUINE_TG_WEBTOOLS="server")
 for k in ("LIQUINE_MODEL", "OPENAI_MODEL", "LIQUINE_VL_MODEL", "OPENAI_BASE_URL"):  # defaults come from the server
     env.pop(k, None)
 logf = open(os.path.join(tmp, "gateway.log"), "w")
@@ -279,7 +310,7 @@ try:
     time.sleep(1)
     r, reqs = turn("hello")
     check("plain turn sends the default tools", r.startswith("plain reply") and tool_names(reqs[0]) ==
-          ["web_search", "web_fetch", "reminder"], f"{r} {tool_names(reqs[0])}")
+          ["web_search", "web_fetch", "reminder", "read_file"], f"{r} {tool_names(reqs[0])}")
     check("system prompt has the tool note", "You can call tools" in reqs[0]["messages"][0]["content"])
     check("default model = the server's first", reqs[0]["model"] == "lfm3", reqs[0]["model"])
     r, reqs = turn("thinker")
@@ -329,7 +360,7 @@ try:
           and [b["callback_data"] for b in kb[-1]] == ["tools:all", "tools:none", "tools:default"], r.replace("\n", " | "))
     r, _ = turn("/tools off web_search")
     r, reqs = turn("hello")
-    check("/tools off removes it from requests", tool_names(reqs[0]) == ["web_fetch", "reminder"], str(tool_names(reqs[0])))
+    check("/tools off removes it from requests", tool_names(reqs[0]) == ["web_fetch", "reminder", "read_file"], str(tool_names(reqs[0])))
     r, reqs = turn("forcecall")
     res = [m for m in reqs[-1]["messages"] if m["role"] == "tool"][-1]["content"]
     check("a tool that is off is refused", res.startswith("error: there is no tool 'web_search'"), res[:80])
@@ -439,7 +470,7 @@ try:
     tap("think:off", mid)
     r, _ = turn("/model")
     mid = last_bot()
-    check("/model lists models as buttons", buttons(mid) == ["model:lfm3", "model:lfm3-vl"], str(buttons(mid)))
+    check("/model lists models as buttons", buttons(mid) == ["model:lfm3", "model:lfm3-vl", "model:tiny", "model:ovf"], str(buttons(mid)))
     tap("model:lfm3-vl", mid)
     check("tap a model", st.chat(CHAT)[1].get("model") == "lfm3-vl" and "Model: lfm3-vl" in fake.msgs[mid]["text"])
     tap("model:lfm3", mid)
@@ -458,8 +489,11 @@ try:
     check("Default button", "rounds" not in st.chat(CHAT)[1] and "✅ Default (4)" in json.dumps(
         fake.msgs[mid]["markup"], ensure_ascii=False))
     r, reqs = turn("BIGLOOP")
-    check("tool-output budget ends the loop", len([q for q in reqs if q.get("tools")]) == 3 and r.startswith("FINAL")
-          and LAST_ROUND_MARK in reqs[-1]["messages"][-1]["content"], f"{len(reqs)} calls: {r[:40]}")
+    last = reqs[-1]["messages"]
+    at = max(i for i, m in enumerate(last) if m.get("content") == "BIGLOOP")
+    big = [m["content"] for m in last[at:] if m["role"] == "tool"]
+    check("one-line 5000-char results go to files (wrapped, head shown)", len(big) == 4 and r.startswith("FINAL")
+          and all("Full output:" in b and len(b) < 4000 for b in big), f"{len(big)} results: {r[:40]}")
 
     r, _ = turn("/system")
     mid = last_bot()
@@ -522,6 +556,48 @@ try:
     turn("hi")
     r, _ = turn("/new")
     check("/new offers the way back", any(d.startswith("resume:") for d in buttons(last_bot())), str(buttons(last_bot())))
+
+    # ---- long outputs go to files; the model reads them with read_file
+    r, reqs = turn("read huge")
+    tool_msgs = [m for m in reqs[-1]["messages"] if m["role"] == "tool"]
+    first = tool_msgs[0]["content"] if tool_msgs else ""
+    m_path = re.search(r"Full output: (\S+?) - ", first)
+    files_root = os.path.realpath(os.path.join(tmp, "files"))
+    check("long output: head + file path to the model", bool(m_path) and first.startswith("row 1: ") and len(first) < 4500
+          and "[Showing lines 1-" in first and os.path.realpath(m_path.group(1)).startswith(files_root)
+          and open(m_path.group(1)).read().count("\n") == 999, first[-160:])
+    check("read_file offered with the tools", "read_file" in tool_names(reqs[0]))
+    check("the model finds a line with read_file", "row 777:" in r and "777" in tool_msgs[-1]["content"], r[:120])
+    stored = [x for x in st.messages(st.chat(CHAT)[0]) if x[1] == "tool"]
+    check("stored: the head and path, not the whole output", stored and max(len(x[2]) for x in stored) < 4500
+          and "Full output:" in stored[0][2])
+    n_read = len(fake.tool_posts)
+    r, reqs = turn("/status")
+    check("/status shows the context window from the server", "Context: ~" in r and "of 200k tokens" in r
+          and "auto-compacts above 183k" in r, r.replace("\n", " | ")[-120:])
+
+    # ---- auto-compaction: a long loop on a model whose window is 6k tokens (compacts above 4.5k)
+    turn("/new")
+    turn("/model tiny")
+    turn("/rounds 12")
+    n0 = len(fake.llm)
+    r, reqs = turn("COMPACTLOOP")
+    summaries = [q for q in fake.llm[n0:] if "context summarization" in str(q["messages"][0]["content"])]
+    with_cp = [q for q in reqs if any(str(m.get("content", "")).startswith("[Checkpoint") for m in q["messages"])]
+    sizes = [(sum(len(json.dumps(m)) for m in q["messages"]) + len(json.dumps(q.get("tools") or []))) // 4 for q in reqs]
+    check("auto-compaction keeps a 12-round reply inside a 6k window", r.startswith("FINAL") and summaries and with_cp
+          and len([q for q in reqs if q.get("tools")]) == 12 and max(sizes) < 6000,
+          f"{len(summaries)} summaries, {len(with_cp)} calls after a checkpoint, max ~{max(sizes)} tokens")
+    check("the checkpoint holds the summary", "A long test loop" in str(with_cp[-1]["messages"]) if with_cp else False)
+    turn("/rounds default")
+
+    # ---- a server that overflows anyway: compact once and retry (pi's overflow recovery)
+    turn("/new")
+    turn("/model ovf")
+    r, reqs = turn("OVFLOOP")
+    check("context overflow: compacted and retried", r.startswith("OVF DONE after compaction") and fake.overflows == 1,
+          f"{r[:60]!r}, {fake.overflows} overflows")
+    turn("/model lfm3")
 
     # a strict server (OpenAI, llama-server without --jinja): non-standard fields and tools are refused with a 400
     fake.strict = True
