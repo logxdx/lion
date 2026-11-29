@@ -187,7 +187,9 @@ try:
     check("split", len(parts) > 1 and all(tgformat.utf16_len(p) <= 3900 for p in parts)
           and all(p.count("```") % 2 == 0 for p in parts) and parts[-1].endswith("tail"), f"{len(parts)} parts")
 
-    time.sleep(1.5)
+    end = time.time() + 15  # startup lists the web tools with node first
+    while time.time() < end and not any(m == "setMyCommands" for _, m, _ in fake.calls):
+        time.sleep(0.2)
     check("setMyCommands", any(m == "setMyCommands" for _, m, _ in fake.calls))
     r = turn("hello", user=STRANGER)
     check("stranger refused", "Not allowed" in r and str(STRANGER) in r, r[:80])
@@ -215,9 +217,11 @@ try:
 
     r = turn("/retry")
     check("/retry", len(r) > 5, r[:80])
-    n_before = len(st.messages(sid1))
+    rows = st.messages(sid1)
+    last_user = max(i for i, x in enumerate(rows) if x[1] == "user")  # the turn may hold tool calls and results too
     r = turn("/undo")
-    check("/undo", "Removed" in r and len(st.messages(sid1)) == n_before - 2, r[:80])
+    check("/undo drops the whole last turn", "Removed" in r and len(st.messages(sid1)) == last_user,
+          f"{len(rows)} -> {len(st.messages(sid1))}, last user at {last_user}: {r[:60]}")
 
     r = turn("/new")
     sid2 = st.chat(CHAT)[0]
@@ -282,6 +286,9 @@ try:
     r = fake.wait_reply(since, quiet=4, timeout=300).replace("\\", "")  # MarkdownV2 escapes off
     check("web_search used for a current fact", "🔧 web_search" in r and re.search(r"\d+\.\d+", r),
           r.replace("\n", " | ")[-300:])
+    r = turn("What is 17.5% of 2348.60?").replace("\\", "")
+    check("percentage computed", "411.005" in r or "411.01" in r, r.replace("\n", " | ")[-160:])
+    print(f"INFO tool use on the percentage: {r[r.index('🔧'):].strip() if '🔧' in r else 'none'}", flush=True)
     # a long page: web_fetch's output goes to a file; the model answers from the head or reads on with read_file
     since = fake.next_msg
     fake.say("Fetch https://en.wikipedia.org/wiki/History_of_Python and tell me in which year Python 3.0 was released. "

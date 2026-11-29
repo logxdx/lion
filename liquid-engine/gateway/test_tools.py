@@ -148,5 +148,37 @@ check("summary failure falls back to stubs", how == "stubs" and "called web_sear
       and "full output /tmp/f1.txt" in new[2]["content"])
 check("nothing to cut in a single round", compact_turn(base + rnd(0, 9000), 2, 100, lambda m: "x" * 50)[1] is None)
 check("serialize labels", serialize([{"role": "user", "content": "hi"}]) == "[User]: hi")
+# ---- the python tool (bubblewrap sandbox)
+from tools import Sandbox  # noqa: E402
+
+sb = Sandbox(timeout=5, mem_mb=512)
+if not sb.ok:
+    print(f"SKIP python sandbox: {sb.error}")
+else:
+    wd = tempfile.mkdtemp(prefix="sandbox-test-")
+    open(os.path.join(wd, "saved.txt"), "w").write("alpha\nbeta\n")
+    check("arithmetic", sb.run("print(round(17.5 / 100 * 2348.60, 3))", wd) == "411.005")
+    check("exact maths with the stdlib", sb.run("from fractions import Fraction as F\nprint(F(1,3)+F(1,6))", wd) == "1/2")
+    r = sb.run("print('before')\nprint(1/0)", wd)
+    check("exception: output, traceback, exit code", r.startswith("before") and "ZeroDivisionError" in r
+          and "exit code 1" in r, r[-80:])
+    t0 = time.time()
+    r = sb.run("while True: pass", wd)
+    check("endless loop is killed", "killed" in r and time.time() - t0 < 9, f"{time.time() - t0:.1f} s: {r[-60:]}")
+    r = sb.run("x = bytearray(2 * 1024**3)", wd)
+    check("memory limit", "MemoryError" in r, r[-60:])
+    r = sb.run("import socket\nsocket.create_connection(('1.1.1.1', 80), timeout=2)", wd)
+    check("no network", "exit code" in r and ("OSError" in r or "unreachable" in r.lower()), r[-80:])
+    r = sb.run("import os\nprint(os.path.exists('/home'), os.path.exists(os.path.expanduser('~/.ssh')))", wd)
+    check("home is not visible", r == "False False", r)
+    r = sb.run("import os\nprint(os.getcwd())\nprint(open('saved.txt').read().split())\n"
+               "open('made.txt', 'w').write('ok')", wd)
+    check("works in its folder, at the real path", r.splitlines() == [wd, "['alpha', 'beta']"]
+          and open(os.path.join(wd, "made.txt")).read() == "ok", r)
+    r = sb.run(f"open({os.path.expanduser('~/.bashrc')!r}).read()", wd)
+    check("files outside the folder are not there", "FileNotFoundError" in r, r[-60:])
+    check("no print -> a hint", sb.run("x = 1", wd) == "(no output: print() the result)")
+    check("off and missing modes", not Sandbox(mode="off").ok and "python3_nonexistent" in
+          Sandbox(python="python3_nonexistent").error)
 print("ALL PASS" if not fails else f"{fails} FAILED")
 sys.exit(1 if fails else 0)

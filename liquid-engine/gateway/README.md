@@ -66,7 +66,7 @@ step (`🔎 query ✓`, `🌐 site ✓`), and the answer ends with the tools use
   a looping model still replies. The preview shows only the newest 8 steps. A long loop stays inside the context
   through auto-compaction (below).
 - **Allowlist per chat**: `/tools` switches tools on and off for that chat (default `LIQUINE_TG_TOOLS`:
-  `web_search,web_fetch,reminder`; `pdf` is available but off). Only the chat's tools are sent to the model, and
+  `web_search,web_fetch,python,reminder`; `pdf` is available but off). Only the chat's tools are sent to the model, and
   a call to any other tool is refused with an error the model sees. `/tools none` makes it a plain chat bot.
 - **Guards**:
   - An identical call (same tool, same arguments) runs once per reply; a repeat gets a note to use the earlier
@@ -96,6 +96,26 @@ llama-server serve them), and `off` drops them.
   `LIQUINE_TG_MAX_REMINDERS` (50).
 - *Ordering*: a scheduled task runs as a turn of its chat, queued behind the reply in progress, and cannot schedule
   further reminders. A reminder is noted in the session after the running turn, so it never lands inside one.
+
+## Python (`tools.py`: `Sandbox`)
+
+The `python` tool runs a short Python 3 program and returns what it prints. It is for calculations (arithmetic,
+percentages, dates, units, statistics) and for processing text or data, including saved outputs, which it opens by
+their "Full output" path. It is on by default, and the prompt tells the model to use it for maths and not search
+the web.
+
+- **Sandbox** (`LIQUINE_TG_PYTHON=bwrap`, the default): `python3 -I` under bubblewrap.
+  - Its own namespaces, so no network; `/usr` read-only, a fresh `/tmp`, and no `/home`.
+  - The only writable folder is the session's saved-output folder, mounted at its real path and used as the current
+    directory.
+  - An empty environment, plus limits: `LIQUINE_TG_PYTHON_TIMEOUT` (20 s, then killed), `LIQUINE_TG_PYTHON_MEM_MB`
+    (1024), CPU time, 64 MB per written file, 256 open files.
+- **Libraries**: the standard library only (`math`, `fractions`, `decimal`, `statistics`, `datetime`, `re`, `json`,
+  `csv`…), with no packages.
+- **Output**: stdout, then stderr and the exit code when the program failed. Long output goes to a file like any
+  tool's.
+- **Without bubblewrap** the tool is not offered at all. `LIQUINE_TG_PYTHON=none` runs it without a sandbox (rlimits
+  only; only for a bot that nobody else can reach), and `off` removes it.
 
 ## Long outputs go to files (`tools.py`: `FileStore`, `read_file`)
 

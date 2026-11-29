@@ -25,7 +25,10 @@ Configuration: environment variables, or KEY=value lines in gateway/.env (or the
   OM_OBSERVE_AT            unobserved-message tokens that trigger the Observer (default 6000)
   OM_REFLECT_AT            observation tokens that trigger the Reflector (default 3000)
   OM_KEEP_TAIL             newest messages always kept verbatim (default 4)
-  LIQUINE_TG_TOOLS         tools a chat starts with (default web_search,web_fetch,reminder; per chat with /tools).
+  LIQUINE_TG_TOOLS         tools a chat starts with (default web_search,web_fetch,python,reminder; per chat: /tools).
+  LIQUINE_TG_PYTHON        the python tool's sandbox: bwrap (default: bubblewrap, no network, only the session's
+                           folder writable), none (no sandbox, rlimits only) or off; LIQUINE_TG_PYTHON_TIMEOUT
+                           seconds (20) and LIQUINE_TG_PYTHON_MEM_MB (1024) per run
                            The server's tools (GET /tools: web_search, web_fetch, pdf) plus the gateway's `reminder`
   LIQUINE_TOOLS_URL        with LIQUINE_TG_WEBTOOLS=server: where /tools lives (default LIQUINE_URL without /v1)
   LIQUINE_TG_MAX_ROUNDS    tool rounds per reply before the model must answer (default 50, at most 100; /rounds)
@@ -64,16 +67,19 @@ from compaction import OVERFLOW, compact_turn, est_tokens  # noqa: E402
 from llm import LLM, ServerError  # noqa: E402
 from memory import ObservationalMemory, Store  # noqa: E402
 import tgformat  # noqa: E402
-from tools import (READ_FILE_DEF, REMINDER_DEF, FileStore, LocalTools, NoTools, Reminders, ServerTools,  # noqa: E402
-                   fmt_time)
+from tools import (PYTHON_DEF, READ_FILE_DEF, REMINDER_DEF, FileStore, LocalTools, NoTools, Reminders,  # noqa: E402
+                   Sandbox, ServerTools, fmt_time)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEBTOOLS_DIRS = [os.path.join(HERE, "..", "tools", "webtools"), os.path.join(HERE, "..", "..", "tools", "webtools")]
 DEFAULT_SYSTEM = ("You are a helpful, friendly assistant chatting on Telegram. Answer clearly and concisely; "
                   "use short paragraphs and Markdown only when it helps.")
-TOOLS_NOTE = ("You can call tools. Call one only for information you do not have; answer arithmetic, general "
-              "knowledge, writing and conversation directly, without tools.")
+TOOLS_NOTE = ("You can call tools. Call one when it helps: for information you do not have, or for work such as "
+              "calculations that you should not do in your head. Answer general knowledge, writing and conversation "
+              "directly.")
 TOOL_HINTS = {
+    "python": "For any calculation (arithmetic, percentages, dates, units, statistics), use python and print() the "
+              "result; never search the web for maths.",
     "web_search": "For recent events and current facts (news, prices, versions, schedules, weather), use web_search, "
                   "then web_fetch the best result if the snippets are not enough; cite the links you used.",
     "reminder": "When the user asks to be reminded, or for something to be done at a time or on a schedule, use reminder.",
@@ -197,7 +203,9 @@ class Gateway:
         else:  # a folder, or the first usable default one; the gateway runs the tools itself
             d = where or next((p for p in WEBTOOLS_DIRS if LocalTools.usable(p)), WEBTOOLS_DIRS[0])
             self.web_tools = LocalTools(os.path.realpath(d), e("LIQUINE_TG_NODE", "node"), timeout, log)
-        self.tools_default = [x for x in e("LIQUINE_TG_TOOLS", "web_search,web_fetch,reminder").replace(" ", "").split(",")
+        self.sandbox = Sandbox(e("LIQUINE_TG_PYTHON", "bwrap"), timeout=int(e("LIQUINE_TG_PYTHON_TIMEOUT", "20")),
+                               mem_mb=int(e("LIQUINE_TG_PYTHON_MEM_MB", "1024")))
+        self.tools_default = [x for x in e("LIQUINE_TG_TOOLS", "web_search,web_fetch,python,reminder").replace(" ", "").split(",")
                               if x]
         self.max_rounds = max(1, min(MAX_ROUNDS_CAP, int(e("LIQUINE_TG_MAX_ROUNDS", "50"))))
         self.files = FileStore(os.path.expanduser(e("LIQUINE_TG_FILES") or os.path.join(os.path.dirname(db), "files")),
@@ -291,6 +299,8 @@ class Gateway:
         """{name: (title, definition)} for every tool a chat can enable right now."""
         wt = self.web_tools
         out = {n: (wt.titles.get(n, n), d) for n, d in wt.available().items()}
+        if self.sandbox.ok:
+            out["python"] = ("Python, sandboxed: calculations and data", PYTHON_DEF)
         out["reminder"] = ("Reminders and scheduled tasks", REMINDER_DEF)
         return out
 
@@ -318,6 +328,7 @@ class Gateway:
                 time.sleep(86400)
         threading.Thread(target=sweep, daemon=True, name="sweep").start()
         log(f"long tool outputs: over {self.files.max_lines} lines / {self.files.max_chars} chars go to {self.files.root}")
+        log(f"python tool: {'sandbox ' + self.sandbox.mode if self.sandbox.ok else 'UNAVAILABLE: ' + self.sandbox.error}")
         log(f"@{self.me.get('username')} polling; memory scope={self.mem.scope}, db={self.store.path}")
         offset = 0
         while True:
@@ -529,7 +540,7 @@ class Gateway:
                     name, raw = c["function"]["name"], c["function"]["arguments"] or ""
                     ui["steps"].append([self.step_label(name, raw), "…"])
                     self.preview(chat_id, ui, content, force=True)
-                    result = self.run_tool(chat_id, name, raw, names, cancel, seen)
+                    result = self.run_tool(chat_id, name, raw, names, cancel, seen, sid)
                     if name not in ("read_file", "reminder"):  # past the limits: the head + "Full output: PATH"
                         result = self.files.fit(chat_id, sid, name, result)
                     ui["steps"][-1][1] = "⚠️" if result.startswith("error") else "✓"
@@ -681,9 +692,12 @@ class Gateway:
         if name == "read_file":
             what = f"/{a['pattern']}/" if a.get("pattern") else f"from line {a.get('offset') or 1}"
             return f"📖 {os.path.basename(str(a.get('path', '')))[:50]} {str(what)[:40]}"
+        if name == "python":
+            lines = [ln.strip() for ln in str(a.get("code", "")).splitlines() if ln.strip() and not ln.startswith("import")]
+            return f"🐍 {(lines[-1] if lines else 'python')[:70]}"
         return f"🔧 {name}"
 
-    def run_tool(self, chat_id, name, raw, allowed, cancel, seen):
+    def run_tool(self, chat_id, name, raw, allowed, cancel, seen, sid=None):
         """Runs one call and returns its result text ("error: ..." for anything the model should correct)."""
         if name not in allowed:
             return f"error: there is no tool {name!r} here; available: {', '.join(allowed) or 'none'}"
@@ -702,9 +716,14 @@ class Gateway:
             res = self.files.read(chat_id, args)
         elif name == "pdf" and not str(args.get("file", "")).startswith(("http://", "https://")):
             res = "error: from Telegram, pdf only reads http(s) URLs"  # never files on the server's disk
-        else:
+        else:  # web tools and python run in a thread, so /stop can abandon them
+            if name == "python":
+                work = self.files.session_dir(chat_id, sid)  # the saved outputs are there, at their real paths
+                job = lambda: self.sandbox.run(str(args.get("code", "")), work)  # noqa: E731
+            else:
+                job = lambda: self.web_tools.call(name, args)  # noqa: E731
             box = []
-            th = threading.Thread(target=lambda: box.append(self.web_tools.call(name, args)), daemon=True)
+            th = threading.Thread(target=lambda: box.append(job()), daemon=True)
             th.start()
             while th.is_alive() and not cancel.is_set():
                 th.join(0.2)

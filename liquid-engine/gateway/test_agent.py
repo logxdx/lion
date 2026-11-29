@@ -123,6 +123,15 @@ def script(body):
         return ("OVF DONE after compaction", []) if checkpoint else ("", [call("web_search", {"query": f"ovf{n}"}, f"o{n}")])
     if "COMPACTLOOP" in asked and tools:
         return "", [call("web_search", {"query": f"cq{len(msgs)}"}, f"k{len(msgs)}")]
+    if text == "calc":
+        return ("", [call("python", {"code": "print(6 * 7)"}, "py1")]) if n == 0 else (f"ANSWER {results[-1]['content']}", [])
+    if text == "count huge":  # python opens a saved output by its Full output path
+        if n == 0:
+            return "", [call("web_search", {"query": "huge"}, "ch1")]
+        if n == 1:
+            path = re.search(r"Full output: (\S+?) - ", results[0]["content"]).group(1)
+            return "", [call("python", {"code": f"print(len(open({path!r}).read().splitlines()))"}, "ch2")]
+        return f"COUNT {results[-1]['content']}", []
     if text == "read huge":
         if n == 0:
             return "", [call("web_search", {"query": "huge"}, "h1")]
@@ -310,7 +319,7 @@ try:
     time.sleep(1)
     r, reqs = turn("hello")
     check("plain turn sends the default tools", r.startswith("plain reply") and tool_names(reqs[0]) ==
-          ["web_search", "web_fetch", "reminder", "read_file"], f"{r} {tool_names(reqs[0])}")
+          ["web_search", "web_fetch", "python", "reminder", "read_file"], f"{r} {tool_names(reqs[0])}")
     check("system prompt has the tool note", "You can call tools" in reqs[0]["messages"][0]["content"])
     check("default model = the server's first", reqs[0]["model"] == "lfm3", reqs[0]["model"])
     r, reqs = turn("thinker")
@@ -356,11 +365,11 @@ try:
 
     r, _ = turn("/tools")
     kb = fake.msgs[fake.next_msg]["markup"]["inline_keyboard"]
-    check("/tools menu", "✅ web_search" in r and "▫️ pdf" in r and len(kb) == 5
+    check("/tools menu", "✅ web_search" in r and "▫️ pdf" in r and len(kb) == 6
           and [b["callback_data"] for b in kb[-1]] == ["tools:all", "tools:none", "tools:default"], r.replace("\n", " | "))
     r, _ = turn("/tools off web_search")
     r, reqs = turn("hello")
-    check("/tools off removes it from requests", tool_names(reqs[0]) == ["web_fetch", "reminder", "read_file"], str(tool_names(reqs[0])))
+    check("/tools off removes it from requests", tool_names(reqs[0]) == ["web_fetch", "python", "reminder", "read_file"], str(tool_names(reqs[0])))
     r, reqs = turn("forcecall")
     res = [m for m in reqs[-1]["messages"] if m["role"] == "tool"][-1]["content"]
     check("a tool that is off is refused", res.startswith("error: there is no tool 'web_search'"), res[:80])
@@ -448,7 +457,7 @@ try:
     check("cancel button", st.q("SELECT active FROM reminders WHERE id=?", rid)[0][0] == 0
           and "No reminders" in fake.msgs[menu]["text"], fake.msgs[menu]["text"][:60])
     r, _ = turn("/status")
-    check("/status shows tools", "Tools: web_search, web_fetch, reminder (up to 4 rounds); 0 reminders" in r,
+    check("/status shows tools", "Tools: web_search, web_fetch, python, reminder (up to 4 rounds); 0 reminders" in r,
           r.replace("\n", " | "))
 
     # ---- widgets: menus that update in place, answer buttons, Stop, confirmations, ForceReply
@@ -571,6 +580,10 @@ try:
     stored = [x for x in st.messages(st.chat(CHAT)[0]) if x[1] == "tool"]
     check("stored: the head and path, not the whole output", stored and max(len(x[2]) for x in stored) < 4500
           and "Full output:" in stored[0][2])
+    r, reqs = turn("calc")
+    check("python tool computes", r.startswith("ANSWER 42") and "🔧 python" in r, r[:60])
+    r, reqs = turn("count huge")
+    check("python reads a saved output at its real path", r.startswith("COUNT 1000"), r[:80])
     n_read = len(fake.tool_posts)
     r, reqs = turn("/status")
     check("/status shows the context window from the server", "Context: ~" in r and "of 200k tokens" in r

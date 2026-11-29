@@ -7,6 +7,9 @@
                {"plain_text_response"} | {"error"}.
   Reminders    the `reminder` tool: one-off or recurring (5-field cron) reminders and scheduled tasks per chat,
                kept in the gateway's sqlite database and fired by a scheduler thread.
+  Sandbox      the `python` tool: a short Python 3 program run under bubblewrap (no network, no home, read-only
+               /usr, only the session's saved-output folder writable, at its real path) with time, memory and
+               file-size limits; standard library only.
   FileStore    long tool outputs, as pi does it: past the line or character limit (whichever comes first, whole
                lines only) the full text goes to a file and the model sees the head plus
                "[Showing lines 1-N of T. Full output: PATH ...]"; the `read_file` tool pages through such files
@@ -239,6 +242,77 @@ class ServerTools:
         return j.get("plain_text_response", json.dumps(j)) if isinstance(j, dict) else json.dumps(j)
 
 
+# ---------------------------------------------------------------------------------------------------- python
+
+PYTHON_DEF = {"type": "function", "function": {
+    "name": "python",
+    "description": (
+        "Run a short Python 3 program and get what it prints. Use it for every calculation (arithmetic, percentages, "
+        "dates and times, unit conversions, statistics, counting) and to process text or data, such as a saved "
+        "output file (open it by its Full output path). Standard library only (math, fractions, decimal, "
+        "statistics, datetime, re, json, csv, itertools ...); no network, no packages. print() the results."),
+    "parameters": {"type": "object", "properties": {
+        "code": {"type": "string", "description": "the program; print() what you need to see"}},
+        "required": ["code"]}}}
+
+
+class Sandbox:
+    """Runs python3 -I under bubblewrap: its own namespaces (no network), /usr read-only, a fresh /tmp, and only
+    `workdir` (bound at its real path, the current directory) writable; rlimits on memory, CPU and file size,
+    a wall-clock timeout. mode "none" runs without bubblewrap (rlimits only), "off" disables the tool."""
+
+    def __init__(self, mode="bwrap", python="python3", timeout=20, mem_mb=1024):
+        self.mode, self.python, self.timeout, self.mem_mb = mode, python, timeout, mem_mb
+        self.error = ""
+        if mode == "off":
+            self.error = "switched off (LIQUINE_TG_PYTHON=off)"
+        elif mode == "bwrap" and not shutil.which("bwrap"):
+            self.error = "bubblewrap (bwrap) is not installed; set LIQUINE_TG_PYTHON=none to run without a sandbox"
+        elif not shutil.which(python):
+            self.error = f"{python} not found"
+        self.ok = not self.error
+
+    def _limits(self):
+        import resource
+        mem = self.mem_mb * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_AS, (mem, mem))
+        resource.setrlimit(resource.RLIMIT_CPU, (self.timeout + 1, self.timeout + 2))
+        resource.setrlimit(resource.RLIMIT_FSIZE, (64 << 20, 64 << 20))
+        resource.setrlimit(resource.RLIMIT_NOFILE, (256, 256))
+
+    def command(self, workdir):
+        py = [shutil.which(self.python), "-I", "-"]
+        if self.mode != "bwrap":
+            return py
+        return ["bwrap", "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+                "--symlink", "usr/bin", "/bin", "--ro-bind-try", "/etc/localtime", "/etc/localtime",
+                "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--bind", workdir, workdir, "--chdir", workdir,
+                "--unshare-all", "--die-with-parent", "--new-session", "--clearenv",
+                "--setenv", "PATH", "/usr/bin", "--setenv", "HOME", workdir, "--setenv", "LANG", "C.UTF-8",
+                "--setenv", "PYTHONIOENCODING", "utf-8"] + py
+
+    def run(self, code, workdir):
+        """-> the program's stdout (+ stderr and the exit code when it failed)."""
+        if not self.ok:
+            return f"error: python is unavailable: {self.error}"
+        os.makedirs(workdir, exist_ok=True)
+        p = subprocess.Popen(self.command(workdir), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             cwd=workdir, preexec_fn=self._limits, start_new_session=True,
+                             env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "PYTHONIOENCODING": "utf-8"})
+        try:
+            out, err = p.communicate(code.encode(), timeout=self.timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)
+            out, err = p.communicate()
+            return (out.decode(errors="replace") + f"\nerror: timed out after {self.timeout} s (killed)").strip()
+        out, err = out.decode(errors="replace"), err.decode(errors="replace")
+        if p.returncode != 0:
+            killed = " (killed: CPU, memory or file-size limit)" if p.returncode < 0 else ""
+            return (out + ("\n" if out else "") + err.strip() + f"\nerror: exit code {p.returncode}{killed}").strip()
+        text = out + (("\n[stderr]\n" + err) if err.strip() else "")
+        return text.rstrip("\n") if text.strip() else "(no output: print() the result)"
+
+
 # ---------------------------------------------------------------------------------------------------- long outputs
 
 READ_FILE_DEF = {"type": "function", "function": {
@@ -284,6 +358,9 @@ class FileStore:
     def chat_dir(self, chat_id):
         return os.path.join(self.root, str(chat_id))
 
+    def session_dir(self, chat_id, sid):
+        return os.path.join(self.chat_dir(chat_id), f"s{sid}")
+
     def fit(self, chat_id, sid, tool, text):
         """The text as the model gets it: unchanged when it fits the limits, else the head and the file note."""
         lines = text.count("\n") + 1
@@ -299,7 +376,7 @@ class FileStore:
         with self.lock:
             self.n += 1
             n = self.n
-        d = os.path.join(self.chat_dir(chat_id), f"s{sid}")
+        d = self.session_dir(chat_id, sid)
         os.makedirs(d, exist_ok=True)
         path = os.path.join(d, f"{time.strftime('%Y%m%d-%H%M%S')}-{n}-{re.sub(r'[^a-z0-9_]', '', tool.lower())}.txt")
         # very long lines (minified pages) are wrapped so that line paging works on them too
