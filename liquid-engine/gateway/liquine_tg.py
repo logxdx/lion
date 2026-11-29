@@ -611,6 +611,7 @@ class Gateway:
             msgs, how = compact_turn(msgs, start, keep, self._summarize, log)
             if how:
                 hows.append(f"earlier rounds to a {how}")
+                log(f"chat {chat_id}: checkpoint: {msgs[start]['content'][:400]!r}")
         after = size(msgs)
         ui["steps"].append([f"🧠 compacted {before // 1000}k → {after // 1000}k tokens", "✓" if hows else "⚠️"])
         log(f"chat {chat_id}: compacted {before} -> {after} tokens (window {window}): {'; '.join(hows) or 'nothing'}")

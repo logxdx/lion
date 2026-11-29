@@ -26,6 +26,9 @@ ap.add_argument("--vl-model", default="lfm3-vl")
 ap.add_argument("--webtools", default="", help="tools/webtools folder the gateway runs (default: its own lookup), "
                                                "'server' or 'off'")
 ap.add_argument("--image", default=os.path.join(HERE, "..", "tests", "assets", "front-page.png"))
+ap.add_argument("--compaction-ctx", type=int, default=0,
+                help="instead of the suite: one long research reply with the context window set to this many tokens, "
+                     "so the real model goes through auto-compaction")
 args = ap.parse_args()
 
 USER, STRANGER, CHAT = 42, 7, 42
@@ -132,6 +135,8 @@ env = dict(os.environ, TELEGRAM_BOT_TOKEN="TEST", TELEGRAM_API_BASE=f"http://127
            TELEGRAM_ALLOWED_USERS=str(USER), LIQUINE_URL=args.url, LIQUINE_TG_DB=db, LIQUINE_TG_THINK="0",
            OM_OBSERVE_AT="250", OM_REFLECT_AT="2000", OM_KEEP_TAIL="2", LIQUINE_MODEL=args.model,
            LIQUINE_VL_MODEL=args.vl_model, LIQUINE_TG_WEBTOOLS=args.webtools)
+if args.compaction_ctx:
+    env["LIQUINE_TG_CONTEXT_TOKENS"] = str(args.compaction_ctx)
 logf = open(os.path.join(tmp, "gateway.log"), "w")
 gw = subprocess.Popen([sys.executable, os.path.join(HERE, "liquine_tg.py"), "--env", "/dev/null"], env=env,
                       stdout=logf, stderr=subprocess.STDOUT)
@@ -149,6 +154,28 @@ def turn(text, **kw):
     fake.say(text, **kw)
     return fake.wait_reply(since)
 
+
+if args.compaction_ctx:  # one long research reply under a small window: the real model writes the checkpoint
+    try:
+        time.sleep(1.5)
+        since = fake.next_msg
+        fake.say("Research this on the web: compare the histories of the Python, Rust and Go programming languages. "
+                 "Search for each one and fetch one detailed page about each, then tell me the year of each one's first "
+                 "stable release.")
+        r = fake.wait_reply(since, quiet=8, timeout=900).replace("\\", "")
+        logtext = open(os.path.join(tmp, "gateway.log")).read()
+        n = logtext.count(": compacted ")
+        check("auto-compaction with the real model, then an answer", n >= 1 and not r.startswith("⚠️") and len(r) > 40,
+              f"{n} compactions | {r.replace(chr(10), ' | ')[-400:]}")
+        for ln in logtext.splitlines():
+            if any(k in ln for k in ("compacted", "checkpoint", "round ", "context window", "overflow")):
+                print("LOG", ln[:500])
+    finally:
+        gw.terminate()
+        gw.wait(5)
+        logf.close()
+    print("ALL PASS" if not fails else f"{fails} FAILED")
+    sys.exit(1 if fails else 0)
 
 try:
     # formatting helpers (offline)
