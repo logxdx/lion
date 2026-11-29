@@ -255,6 +255,13 @@ try:
     r = fake.wait_reply(since, quiet=4, timeout=300).replace("\\", "")  # MarkdownV2 escapes off
     check("web_search used for a current fact", "🔧 web_search" in r and re.search(r"\d+\.\d+", r),
           r.replace("\n", " | ")[-300:])
+    # a long page: web_fetch's output goes to a file; the model answers from the head or reads on with read_file
+    since = fake.next_msg
+    fake.say("Fetch https://en.wikipedia.org/wiki/History_of_Python and tell me in which year Python 3.0 was released. "
+             "Answer with the year.")
+    r = fake.wait_reply(since, quiet=4, timeout=300).replace("\\", "")
+    check("long page fetched and answered", "2008" in r and "🔧 web_fetch" in r, r.replace("\n", " | ")[-200:])
+    print(f"INFO read_file on the saved page: {'used' if 'read_file' in r else 'not used'}", flush=True)
     t0 = time.time()
     r = turn("Remind me in 1 minute to drink water.")
     rows = Store(db).q("SELECT text, due, cron, task FROM reminders WHERE active=1")
