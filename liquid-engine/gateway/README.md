@@ -17,9 +17,17 @@ server lists; with no `LIQUINE_VL_MODEL` images go to that same model.
 
 ## What it does
 
-- Streams replies by editing one message (about 1 edit/s), then sends the final text as MarkdownV2.
-  If Telegram rejects the markup, it falls back to plain text. Long replies are split at the 4096 limit,
-  and code fences are closed and reopened across the pieces.
+- Streams replies live, then sends the final text as MarkdownV2.
+  - **Private chats** use Telegram's native draft (Bot API `sendMessageDraft`, every 0.5 s). It shows "Thinking…",
+    then the tool steps as they run (`🔎 query …` → `✓`) and the answer as it is written.
+    - The draft vanishes when the final message is sent, so the steps go with it; the answer ends with a one-line
+      🔧 summary.
+    - Its own stop button stops the reply.
+    - An idle draft (a slow tool) is refreshed every 15 s, since Telegram drops a draft after about 30 s.
+  - **Groups**, or `LIQUINE_TG_DRAFTS=0`, or a draft call that fails: a preview message is edited (about once a
+    second) and finally replaced by the answer.
+  - If Telegram rejects the markup, the final text falls back to plain text. Long replies are split at the 4096 limit,
+    and code fences are closed and reopened across the pieces.
 - Runs tools in a loop (below): web search and fetch, reminders and scheduled tasks.
 - Photos and image documents go to `LIQUINE_VL_MODEL` (e.g. `lfm3-vl`) for that turn only, without tools.
   Later turns see `[image]` plus the reply, so the text model stays loaded.
@@ -47,7 +55,8 @@ still work.
 | `/retry` `/undo` `/stop` `/compact` | see below | |
 
 Buttons on replies:
-- **While a reply is generated**, its preview message has ⏹ **Stop**, which acts at once, like `/stop`.
+- **While a reply is generated**, the draft's stop button (private chats) or the preview message's ⏹ **Stop**
+  (groups) acts at once, like `/stop`.
 - **The newest answer** has 🔁 **Retry** and ↩️ **Undo**. They move to each new answer, so an older reply can't be
   retried by mistake.
 - **A reminder** comes with 😴 **10 min** / **1 hour** snooze buttons, plus 🛑 **Stop repeating** for a recurring

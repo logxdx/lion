@@ -38,6 +38,7 @@ class Fake:
         self.toasts = []      # answerCallbackQuery texts
         self.overflows = 0    # requests refused for context size
         self.poll_timeouts = []  # the timeout each getUpdates asked Telegram to hold it for
+        self.drafts = []      # sendMessageDraft calls
 
     def push(self, **upd):
         with self.cv:
@@ -63,13 +64,20 @@ class Fake:
                 return [u for u in self.updates if u["update_id"] >= p.get("offset", 0)]
             if method == "sendMessage":
                 self.next_msg += 1
-                self.msgs[self.next_msg] = {"text": p["text"], "markup": p.get("reply_markup"), "edits": 0}
+                self.msgs[self.next_msg] = {"text": p["text"], "markup": p.get("reply_markup"), "edits": 0,
+                                            "chat": p["chat_id"], "history": [p["text"]]}
                 return {"message_id": self.next_msg}
             if method == "editMessageText":  # as Telegram: an edit without reply_markup drops the buttons
                 m = self.msgs[p["message_id"]]
                 if m["text"] == p["text"] and m["markup"] == p.get("reply_markup"):
                     raise ValueError("Bad Request: message is not modified")
                 m.update(text=p["text"], markup=p.get("reply_markup"), edits=m["edits"] + 1)
+                m["history"].append(p["text"])
+                return True
+            if method == "sendMessageDraft":  # as Telegram: private chats only, a non-zero draft id
+                if int(p["chat_id"]) < 0 or not p.get("draft_id"):
+                    raise ValueError("Bad Request: drafts are only for private chats")
+                self.drafts.append({"t": time.time(), **p})
                 return True
             if method == "editMessageReplyMarkup":
                 self.msgs[p["message_id"]]["markup"] = p.get("reply_markup")
@@ -153,6 +161,8 @@ def script(body):
         return f"ANSWER from {n} results: {results[-1]['content'][:60]}", []
     if text.startswith("search ") and "web_search" in tools:
         return "Let me look.", [call("web_search", {"query": text[7:]}, "s1")]
+    if text == "slow stream":
+        return "Streaming " + " ".join(f"word{i}" for i in range(30)), []
     if text == "thinker":
         return "<think>secret plan</think>\nThe answer is 4.", []
     if text == "two calls":
@@ -247,8 +257,11 @@ class H(BaseHTTPRequestHandler):
                 self.wfile.flush()
             try:
                 ev({"role": "assistant", "content": None})
+                slow = content.startswith("Streaming word")  # a model slow enough for several draft updates
                 for i in range(0, len(content), 7):
                     ev({"content": content[i:i + 7]})
+                    if slow:
+                        time.sleep(0.12)
                 for i, c in enumerate(calls):  # OpenAI style: id + name first, arguments in two fragments
                     half = len(c["args"]) // 2
                     ev({"tool_calls": [{"index": i, "id": c["id"], "type": "function",
@@ -332,7 +345,13 @@ try:
     check("<think> in content is hidden and not stored", r.startswith("The answer is 4.") and "secret" not in r
           and rows[-1][2] == "The answer is 4.", f"{r!r} / {rows[-1][2]!r}")
 
+    nd = len(fake.drafts)
     r, reqs = turn("search berlin flats")
+    texts = [d["text"] for d in fake.drafts[nd:]]
+    check("private chat: a native draft ('Thinking…', then the tool step)", texts and texts[0] == ""
+          and any("🔎 berlin flats" in x for x in texts) and len({d["draft_id"] for d in fake.drafts[nd:]}) == 1,
+          f"{len(texts)} drafts: {texts[:4]}")
+    check("the final message has no steps (the draft vanished with them)", "🔎" not in r and "▌" not in r, r[:120])
     sid = st.chat(CHAT)[0]
     rows = st.messages(sid)
     check("tool round then answer", "ANSWER from 1 results: RESULT[web_search:berlin flats]" in r and len(reqs) == 2, r)
@@ -345,6 +364,12 @@ try:
           and rows[-3][5].get("tool_calls") and rows[-2][5] == {"tool_call_id": "s1", "name": "web_search"},
           str([(r_[1], r_[5]) for r_ in rows[-4:]]))
 
+    nd = len(fake.drafts)
+    r, _ = turn("slow stream")
+    texts = [d["text"] for d in fake.drafts[nd:] if d["text"]]
+    check("the answer streams into the draft as it is generated", len(texts) >= 3
+          and all(texts[i] != texts[i + 1] for i in range(len(texts) - 1)) and texts[0].startswith("Streaming")
+          and r.startswith("Streaming word0 word1") and "word29" in r, f"{len(texts)} drafts, last {texts[-1:]!r}")
     r, reqs = turn("two calls")
     check("two calls in one round", "ANSWER from 2 results" in r and "web_search" in r and "web_fetch" in r, r)
     r, reqs = turn("hello again")
@@ -546,16 +571,30 @@ try:
     check("Undo button removes the turn", "Removed" in r and len(st.messages(st.chat(CHAT)[0])) == n - 4
           and buttons(a3) == [], r[:60])
 
-    since = fake.next_msg
+    # private chat: a native draft streams the steps; its stop button stops the reply
+    since, nd = fake.next_msg, len(fake.drafts)
     fake.say("slow")
     time.sleep(1.5)
-    pv = last_bot()
-    has_stop = buttons(pv) == ["stop"]
+    drafts = fake.drafts[nd:]
+    live = drafts[-1] if drafts else {}
+    check("draft shows the running tool step, with a stop button", "🔎 slow …" in live.get("text", "")
+          and live.get("can_stop") is True and fake.next_msg == since, str(live)[:160])
     t0 = time.time()
-    tap("stop", pv, wait=0.05)
+    fake.push(stopped_message_generation={"chat": {"id": CHAT, "type": "private"}, "draft_id": live.get("draft_id")})
     r = fake.wait_reply(since, want="stopped")
-    check("⏹ Stop on the preview", has_stop and time.time() - t0 < 3 and "Stopping…" in fake.toasts
-          and "stop" not in buttons(pv), f"{time.time() - t0:.1f} s, buttons {buttons(pv)}")
+    check("draft's stop button stops the reply", time.time() - t0 < 3, f"{time.time() - t0:.1f} s")
+
+    # a group chat cannot have drafts: the preview message is edited, with ⏹ Stop, and the answer replaces the steps
+    since = fake.next_msg
+    fake.push(message={"message_id": 9999, "from": {"id": USER, "first_name": "T"}, "date": int(time.time()),
+                       "chat": {"id": -100123, "type": "group"}, "text": "@agent_test_bot search groupy"})
+    r = fake.wait_reply(since)
+    gm = fake.msgs[since + 1]
+    check("group: steps shown in the edited preview, then replaced by the answer", gm["chat"] == -100123
+          and any("🔎 groupy" in h for h in gm["history"]) and "🔎 groupy" not in gm["text"]
+          and "ANSWER from 1 results" in gm["text"].replace("\\", "")
+          and any(b["callback_data"] == "stop" for row in (fake.msgs[since + 1]["markup"] or {}).get("inline_keyboard", [])
+                  for b in row) is False, gm["history"][:3])
 
     r, _ = turn("/clear")
     mid = last_bot()

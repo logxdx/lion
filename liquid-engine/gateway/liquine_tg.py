@@ -32,6 +32,9 @@ Configuration: environment variables, or KEY=value lines in gateway/.env (or the
                            seconds (20) and LIQUINE_TG_PYTHON_MEM_MB (1024) per run
                            The server's tools (GET /tools: web_search, web_fetch, pdf) plus the gateway's `reminder`
   LIQUINE_TOOLS_URL        with LIQUINE_TG_WEBTOOLS=server: where /tools lives (default LIQUINE_URL without /v1)
+  LIQUINE_TG_DRAFTS        1 (default): private chats stream into a native Telegram draft (sendMessageDraft) that
+                           shows the answer and the tool steps live and vanishes when the reply is sent; 0: edit a
+                           preview message instead (always the case in groups)
   LIQUINE_TG_MAX_ROUNDS    tool rounds per reply before the model must answer (default 50, at most 100; /rounds)
   LIQUINE_TG_INLINE_LINES / LIQUINE_TG_INLINE_CHARS  a tool output longer than this (default 200 lines / 4000
                            characters, whichever comes first) is saved to a file; the model gets its head and the path,
@@ -55,6 +58,7 @@ import http.client
 import json
 import os
 import queue
+import random
 import re
 import socket
 import ssl
@@ -285,6 +289,7 @@ class Gateway:
         self.tools_default = [x for x in e("LIQUINE_TG_TOOLS", "web_search,web_fetch,python,reminder").replace(" ", "").split(",")
                               if x]
         self.max_rounds = max(1, min(MAX_ROUNDS_CAP, int(e("LIQUINE_TG_MAX_ROUNDS", "50"))))
+        self.drafts = e("LIQUINE_TG_DRAFTS", "1") == "1"  # stream private chats into native drafts
         self.files = FileStore(os.path.expanduser(e("LIQUINE_TG_FILES") or os.path.join(os.path.dirname(db), "files")),
                                int(e("LIQUINE_TG_INLINE_LINES", "200")), int(e("LIQUINE_TG_INLINE_CHARS", "4000")),
                                keep_days=int(e("LIQUINE_TG_FILE_DAYS", "30")), log=log)
@@ -431,7 +436,8 @@ class Gateway:
         offset = 0
         while True:
             try:
-                ups = self.tg("getUpdates", timeout=55, offset=offset, allowed_updates=["message", "callback_query"])
+                ups = self.tg("getUpdates", timeout=55, offset=offset,
+                              allowed_updates=["message", "callback_query", "stopped_message_generation"])
             except Exception as err:
                 log("getUpdates:", err)
                 time.sleep(3)
@@ -444,6 +450,13 @@ class Gateway:
                     traceback.print_exc()
 
     def dispatch(self, u):
+        if "stopped_message_generation" in u:  # the stop button of a streaming draft: like /stop, right away
+            smg = u["stopped_message_generation"]
+            chat_id = (smg.get("chat") or {}).get("id") or smg.get("chat_id")
+            ev = self.cancels.get(chat_id)
+            if ev:
+                ev.set()
+            return
         if "callback_query" in u:  # a button: acknowledged at once (the spinner stops), acted on in the chat's queue
             cq = u["callback_query"]
             ok = self.authorized(cq["from"]["id"]) and cq.get("message")
@@ -585,19 +598,30 @@ class Gateway:
         cancel = self.cancels[chat_id] = threading.Event()
         done = threading.Event()
 
-        def typing():
+        # private chats stream into a native draft (Bot API sendMessageDraft): the answer and the tool steps show live
+        # and vanish when the final message is sent; groups (and any chat where drafts fail) edit a preview message
+        ui = {"header": header, "steps": [], "preview": None, "last": 0.0, "hold": 0.0, "content": "",
+              "mode": "draft" if self.drafts and int(chat_id) > 0 else "edit", "draft_id": random.randint(1, 2**31 - 1)}
+
+        def typing():  # edit mode: the typing indicator; draft mode: keep the draft alive (it lasts ~30 s unrefreshed)
             while not done.wait(4.5):
                 try:
-                    self.tg("sendChatAction", chat_id=chat_id, action="typing")
+                    if ui["mode"] == "draft":
+                        if time.time() - ui["last"] > 15:
+                            self.preview(chat_id, ui, ui["content"], force=True)
+                    else:
+                        self.tg("sendChatAction", chat_id=chat_id, action="typing")
                 except Exception:
                     pass
 
         try:
-            self.tg("sendChatAction", chat_id=chat_id, action="typing")
+            if ui["mode"] == "draft":
+                self.preview(chat_id, ui, "", force=True)  # "Thinking…" until the first token or tool step
+            if ui["mode"] == "edit":
+                self.tg("sendChatAction", chat_id=chat_id, action="typing")
         except Exception:
             pass
         threading.Thread(target=typing, daemon=True).start()
-        ui = {"header": header, "steps": [], "preview": None, "last": 0.0, "hold": 0.0}
         turn, seen, rounds, content, info = [], {}, 0, "", {}
         start = len(msgs)       # msgs[start:] are this reply's tool rounds
         usage = None            # (tokens the server counted at the last call, index of the first message after it)
@@ -754,9 +778,11 @@ class Gateway:
         return visible(content), info
 
     def preview(self, chat_id, ui, content, force=False):
-        """Edit the preview message (about once a second): header, tool steps, then the text so far."""
+        """The live view of a reply: header, tool steps, then the text so far. Draft mode: a native draft (every 0.5 s;
+        its own stop button); edit mode: the preview message, edited about once a second, with a ⏹ Stop button."""
+        ui["content"] = content
         now = time.time()
-        if now < ui["hold"] or (not force and now - ui["last"] <= 1.0):
+        if now < ui["hold"] or (not force and now - ui["last"] <= (0.5 if ui["mode"] == "draft" else 1.0)):
             return
         parts = [ui["header"][:300]] if ui["header"] else []
         if ui["steps"]:  # the newest steps only: a 50-round loop must still fit one message
@@ -764,6 +790,20 @@ class Gateway:
             more = [f"… {len(ui['steps']) - len(shown)} earlier steps"] if len(ui["steps"]) > len(shown) else []
             parts.append("\n".join(more + [f"{label} {m}" for label, m in shown]))
         body = visible(content).strip()
+        if ui["mode"] == "draft":
+            if body:
+                parts.append(body[:3500])
+            try:  # empty text: Telegram shows its "Thinking…" placeholder
+                self.tg("sendMessageDraft", chat_id=chat_id, draft_id=ui["draft_id"], text="\n\n".join(parts)[:4096],
+                        can_stop=True)
+                ui["last"] = now
+                return
+            except TGError as err:
+                if err.retry_after:
+                    ui["hold"] = now + err.retry_after
+                    return
+                log(f"sendMessageDraft failed ({err}); streaming by editing a message from now on")
+                self.drafts, ui["mode"] = False, "edit"
         parts.append((body[:3000] + " ▌") if body else ("💭 thinking…" if not ui["steps"] else "▌"))
         try:
             ui["preview"] = self._send1(chat_id, "\n\n".join(parts), ui["preview"], reply_markup=kb(STOP_KB))
