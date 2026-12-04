@@ -50,10 +50,13 @@ Configuration: environment variables, or KEY=value lines in gateway/.env (or the
 import argparse
 import base64
 import collections
+import http.client
 import json
 import os
 import queue
 import re
+import socket
+import ssl
 import sys
 import threading
 import time
@@ -150,30 +153,74 @@ class TGError(Exception):
         self.code, self.desc, self.retry_after = code, desc, retry_after
 
 
+CONNECT_TIMEOUT = 5  # per address: a dead route (often IPv6) costs this, not the whole request timeout
+
+
 class Telegram:
+    """Bot API client. Connections try each address of the host with a short connect timeout and remember which
+    address family worked, so a broken IPv6 route doesn't stall every request (urllib waits the full timeout on the
+    first address before trying the next)."""
+
     def __init__(self, token, base="https://api.telegram.org"):
-        self.api, self.files = f"{base.rstrip('/')}/bot{token}/", f"{base.rstrip('/')}/file/bot{token}/"
+        u = urllib.parse.urlsplit(base.rstrip("/"))
+        self.https, self.host, self.port = u.scheme == "https", u.hostname, u.port or (443 if u.scheme == "https" else 80)
+        self.prefix = u.path
+        self.api, self.files = f"{u.path}/bot{token}/", f"{u.path}/file/bot{token}/"
+        self.family = None  # the address family that last connected
+        self.ctx = ssl.create_default_context() if self.https else None
+
+    def _connect(self, timeout):
+        addrs = socket.getaddrinfo(self.host, self.port, 0, socket.SOCK_STREAM)
+        addrs.sort(key=lambda a: a[0] != self.family)  # the family that worked last goes first
+        err = None
+        for family, kind, proto, _, addr in addrs:
+            s = socket.socket(family, kind, proto)
+            s.settimeout(CONNECT_TIMEOUT)
+            try:
+                s.connect(addr)
+            except OSError as e:
+                err = e
+                s.close()
+                continue
+            if self.family != family:
+                if self.family is not None or family != addrs[0][0]:
+                    log(f"telegram: connecting over {'IPv6' if family == socket.AF_INET6 else 'IPv4'}")
+                self.family = family
+            s.settimeout(timeout)
+            return self.ctx.wrap_socket(s, server_hostname=self.host) if self.https else s
+        raise err or OSError(f"cannot resolve {self.host}")
+
+    def _request(self, method, path, body, timeout):
+        conn = (http.client.HTTPSConnection if self.https else http.client.HTTPConnection)(self.host, self.port,
+                                                                                            timeout=timeout)
+        conn.sock = self._connect(timeout)
+        try:
+            conn.request(method, path, body, {"Content-Type": "application/json"} if body is not None else {})
+            r = conn.getresponse()
+            return r.status, r.read()
+        finally:
+            conn.close()
 
     def __call__(self, method, **params):
         """Every keyword goes to Telegram, `timeout` too (getUpdates' long poll: Telegram holds the request that many
         seconds while there is nothing new); the HTTP timeout is that plus 30 s."""
-        req = urllib.request.Request(self.api + method, json.dumps(params).encode(), {"Content-Type": "application/json"})
+        status, data = self._request("POST", self.api + method, json.dumps(params).encode(),
+                                     30 + int(params.get("timeout") or 0))
         try:
-            with urllib.request.urlopen(req, timeout=30 + int(params.get("timeout") or 0)) as r:
-                j = json.load(r)
-        except urllib.error.HTTPError as e:
-            try:
-                j = json.load(e)
-            except Exception:
-                raise TGError(e.code, str(e)) from None
+            j = json.loads(data)
+        except ValueError:
+            raise TGError(status, data[:200].decode(errors="replace")) from None
         if not j.get("ok"):
-            raise TGError(j.get("error_code", 0), j.get("description", ""), (j.get("parameters") or {}).get("retry_after", 0))
+            raise TGError(j.get("error_code", status), j.get("description", ""),
+                          (j.get("parameters") or {}).get("retry_after", 0))
         return j["result"]
 
     def download(self, file_id):
         path = self("getFile", file_id=file_id)["file_path"]
-        with urllib.request.urlopen(self.files + path, timeout=60) as r:
-            return r.read(), path
+        status, data = self._request("GET", self.files + path, None, 60)
+        if status != 200:
+            raise TGError(status, f"file download failed ({status})")
+        return data, path
 
 
 class Gateway:
