@@ -143,6 +143,20 @@ class LLM:
         with self._open("/models", timeout=10) as r:
             return json.load(r).get("data", [])
 
+    def server_default(self):
+        """The model a router serves by default, or None: lion and llama-server in router mode answer /props with
+        role "router" and their default model's props."""
+        try:
+            root = re.sub(r"/v1$", "", self.base)
+            with urllib.request.urlopen(f"{root}/props", timeout=5) as r:
+                j = json.load(r)
+            if j.get("role") == "router":
+                m = j.get("model_alias") or j.get("model")
+                return m if isinstance(m, str) and m else None
+        except Exception:
+            pass
+        return None
+
     def context_window(self, model):
         """The model's context size in tokens, as the server reports it, or None. /models fields first (lion and our
         engines: meta.n_ctx; vLLM: max_model_len; OpenRouter, LM Studio: context_length), then llama-server's /props."""

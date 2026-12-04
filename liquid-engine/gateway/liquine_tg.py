@@ -11,7 +11,8 @@ Configuration: environment variables, or KEY=value lines in gateway/.env (or the
   TELEGRAM_ALLOWED_USERS   comma-separated Telegram user ids allowed to talk to the bot (required unless
                            TELEGRAM_ALLOW_ALL=1); a stranger is told their id so it can be added
   LIQUINE_URL              server base URL, with /v1 (or OPENAI_BASE_URL; default http://127.0.0.1:11434/v1)
-  LIQUINE_MODEL            default model (or OPENAI_MODEL; default the first model the server lists)
+  LIQUINE_MODEL            default model (or OPENAI_MODEL); unset: the server's own default (lion and llama-server
+                           report it in /props; followed when it changes), else the first model it lists
   LIQUINE_VL_MODEL         model for turns with an image (default: the chat's model)
   LIQUINE_API_KEY          bearer token, if the server needs one (or OPENAI_API_KEY)
   LIQUINE_TG_WEBTOOLS      where web_search/web_fetch/pdf come from: a tools/webtools folder the gateway runs with
@@ -156,6 +157,10 @@ class TGError(Exception):
 CONNECT_TIMEOUT = 5  # per address: a dead route (often IPv6) costs this, not the whole request timeout
 
 
+class NotSent(Exception):
+    """A Telegram request that failed before any byte was sent (safe to retry for any method)."""
+
+
 class Telegram:
     """Bot API client. Connections try each address of the host with a short connect timeout and remember which
     address family worked, so a broken IPv6 route doesn't stall every request (urllib waits the full timeout on the
@@ -193,7 +198,10 @@ class Telegram:
     def _request(self, method, path, body, timeout):
         conn = (http.client.HTTPSConnection if self.https else http.client.HTTPConnection)(self.host, self.port,
                                                                                             timeout=timeout)
-        conn.sock = self._connect(timeout)
+        try:
+            conn.sock = self._connect(timeout)
+        except OSError as err:  # connect or TLS handshake: the request was never sent
+            raise NotSent() from err
         try:
             conn.request(method, path, body, {"Content-Type": "application/json"} if body is not None else {})
             r = conn.getresponse()
@@ -201,11 +209,30 @@ class Telegram:
         finally:
             conn.close()
 
+    # methods that are safe to send twice (a lost response is retried); others are retried only if nothing was sent
+    IDEMPOTENT = {"getMe", "getUpdates", "getFile", "setMyCommands", "editMessageText", "editMessageReplyMarkup",
+                  "answerCallbackQuery", "sendChatAction", "deleteMessage", "sendMessageDraft"}
+
     def __call__(self, method, **params):
         """Every keyword goes to Telegram, `timeout` too (getUpdates' long poll: Telegram holds the request that many
-        seconds while there is nothing new); the HTTP timeout is that plus 30 s."""
-        status, data = self._request("POST", self.api + method, json.dumps(params).encode(),
-                                     30 + int(params.get("timeout") or 0))
+        seconds while there is nothing new); the HTTP timeout is that plus 30 s. Network failures are retried
+        (3 tries, 1 s then 2 s apart) when the request never left (connect or TLS handshake failed) or the method is
+        idempotent."""
+        body, timeout = json.dumps(params).encode(), 30 + int(params.get("timeout") or 0)
+        for attempt in range(3):
+            try:
+                status, data = self._request("POST", self.api + method, body, timeout)
+                break
+            except NotSent as err:
+                cause = err.__cause__
+            except OSError as err:
+                if method not in self.IDEMPOTENT:
+                    raise
+                cause = err
+            if attempt == 2:
+                raise cause
+            log(f"telegram {method}: {type(cause).__name__}: {cause}; retrying")
+            time.sleep(1 + attempt)
         try:
             j = json.loads(data)
         except ValueError:
@@ -232,6 +259,7 @@ class Gateway:
         self.llm = LLM(e("LIQUINE_URL") or e("OPENAI_BASE_URL") or "http://127.0.0.1:11434/v1",
                        e("LIQUINE_MODEL") or e("OPENAI_MODEL") or "", e("LIQUINE_API_KEY") or e("OPENAI_API_KEY"),
                        log=log)
+        self.model_pinned = bool(self.llm.model)  # LIQUINE_MODEL set: never follow the server's default
         self.vl_model = e("LIQUINE_VL_MODEL", "")
         self.think_default = e("LIQUINE_TG_THINK", "1") == "1"
         self.system_default = e("LIQUINE_TG_SYSTEM", DEFAULT_SYSTEM)
@@ -335,13 +363,24 @@ class Gateway:
                      "rounds": s.get("rounds", self.max_rounds)}
 
     def default_model(self):
-        """LIQUINE_MODEL, or the first model the server lists (looked up at most every 30 s until the server answers)."""
-        if not self.llm.model and time.time() - getattr(self, "_model_tried", 0) > 30:
+        """LIQUINE_MODEL when set; else the server's own default (a router such as lion reports it in /props),
+        else the first model it lists. Looked up again every 5 min (every 30 s while nothing answered), so changing
+        lion's default_model changes the bot's."""
+        if self.model_pinned:
+            return self.llm.model
+        wait = 300 if self.llm.model else 30
+        if time.time() - getattr(self, "_model_tried", 0) > wait:
             self._model_tried = time.time()
-            try:
-                self.llm.model = (self.llm.models() or [""])[0]
-            except Exception:
-                pass
+            m = self.llm.server_default()
+            if not m:
+                try:
+                    m = (self.llm.models() or [""])[0]
+                except Exception:
+                    m = None
+            if m and m != self.llm.model:
+                if self.llm.model:
+                    log(f"default model is now {m} (was {self.llm.model})")
+                self.llm.model = m
         return self.llm.model
 
     def all_tools(self):
@@ -355,7 +394,17 @@ class Gateway:
 
     # ---- update loop ----------------------------------------------------------------------------------------
     def run(self):
-        self.me = self.tg("getMe")
+        delay = 3
+        while True:  # Telegram unreachable at startup: keep trying rather than exit
+            try:
+                self.me = self.tg("getMe")
+                break
+            except TGError:
+                raise  # a real answer (bad token...): retrying will not help
+            except Exception as err:
+                log(f"telegram unreachable ({type(err).__name__}: {err}); retrying in {delay} s")
+                time.sleep(delay)
+                delay = min(delay * 2, 60)
         try:
             self.tg("setMyCommands", commands=[{"command": c, "description": d} for c, d in COMMANDS])
         except TGError as err:
