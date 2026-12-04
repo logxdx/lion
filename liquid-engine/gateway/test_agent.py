@@ -37,6 +37,7 @@ class Fake:
         self.rejected = []
         self.toasts = []      # answerCallbackQuery texts
         self.overflows = 0    # requests refused for context size
+        self.poll_timeouts = []  # the timeout each getUpdates asked Telegram to hold it for
 
     def push(self, **upd):
         with self.cv:
@@ -55,6 +56,7 @@ class Fake:
             if method == "getMe":
                 return {"id": 999, "is_bot": True, "username": "agent_test_bot"}
             if method == "getUpdates":
+                self.poll_timeouts.append(p.get("timeout"))
                 end = time.time() + min(p.get("timeout", 0), 1)
                 while not [u for u in self.updates if u["update_id"] >= p.get("offset", 0)] and time.time() < end:
                     self.cv.wait(0.05)
@@ -316,7 +318,10 @@ def last_bot():
 
 st = Store(db)
 try:
-    time.sleep(1)
+    time.sleep(3)
+    pt = list(fake.poll_timeouts)
+    check("getUpdates long-polls (Telegram holds it, no busy loop)", pt and all((t or 0) >= 30 for t in pt) and len(pt) < 10,
+          f"{len(pt)} polls in 3 s, timeouts {pt[:3]}")
     r, reqs = turn("hello")
     check("plain turn sends the default tools", r.startswith("plain reply") and tool_names(reqs[0]) ==
           ["web_search", "web_fetch", "python", "reminder", "read_file"], f"{r} {tool_names(reqs[0])}")

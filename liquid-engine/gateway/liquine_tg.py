@@ -154,10 +154,12 @@ class Telegram:
     def __init__(self, token, base="https://api.telegram.org"):
         self.api, self.files = f"{base.rstrip('/')}/bot{token}/", f"{base.rstrip('/')}/file/bot{token}/"
 
-    def __call__(self, method, timeout=30, **params):
+    def __call__(self, method, **params):
+        """Every keyword goes to Telegram, `timeout` too (getUpdates' long poll: Telegram holds the request that many
+        seconds while there is nothing new); the HTTP timeout is that plus 30 s."""
         req = urllib.request.Request(self.api + method, json.dumps(params).encode(), {"Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with urllib.request.urlopen(req, timeout=30 + int(params.get("timeout") or 0)) as r:
                 j = json.load(r)
         except urllib.error.HTTPError as e:
             try:
