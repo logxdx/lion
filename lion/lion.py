@@ -73,6 +73,17 @@ def log(msg):
         _log_dropped += 1
 
 
+def exit_after_log(code=0, timeout=1.0):
+    """Exits once the stderr writer has written the queued lines (at most `timeout`: stderr may be blocked). os._exit,
+    since a normal interpreter shutdown aborts ("could not acquire lock for <stderr> ... daemon threads", exit 134) when
+    it finds the writer thread inside a write."""
+    end = time.time() + timeout
+    while not _log_q.empty() and time.time() < end:
+        time.sleep(0.02)
+    time.sleep(0.05)   # the last line taken from the queue is being written
+    os._exit(code)
+
+
 def open_log_file(path, max_bytes=10 << 20):
     """<state_dir>/lion.log, appended; moved to lion.log.1 when it passes max_bytes at startup."""
     global _log_file
@@ -811,6 +822,7 @@ def main():
     finally:
         gw.fleet.shutdown()
         log("bye")
+    exit_after_log(0)
 
 
 if __name__ == "__main__":

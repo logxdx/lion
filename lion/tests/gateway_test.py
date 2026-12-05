@@ -204,6 +204,7 @@ try:
 finally:
     gw.terminate()
     gw.wait(timeout=30)
+check("SIGTERM: lion exits 0 (no abort at interpreter shutdown)", gw.returncode == 0, f"exit {gw.returncode}")
 
 # a stderr that blocks (a terminal stopped with Ctrl+S, a frozen pane): the gateway must keep serving, starting servers
 # and unloading them (it used to hang in its first log line while starting a server). Simulated with a pipe that is full
