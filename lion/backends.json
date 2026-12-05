@@ -31,6 +31,14 @@
       "models": [
         {"id": "raon-1-nano", "n_ctx": 131072, "slots": 4}
       ]
+    },
+    {
+      "name": "hyperparse",
+      "command": ["~/.local/bin/hyperparse_server", "--host", "127.0.0.1", "--port", "11502", "--idle-unload", "0"],
+      "port": 11502,
+      "routes": ["/parse", "/parse/stream"],
+      "mount": "/hyperparse",
+      "mount_html_paths": ["/models"]
     }
   ]
 }

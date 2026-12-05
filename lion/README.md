@@ -14,7 +14,36 @@ when a request needs one of its models and stops after 10 minutes idle. Only one
 
 - **Web UI:** llama.cpp's chat UI (MIT), branded **Lion**. It runs in llama-server's router mode, so it shows a
   model picker over all models.
+- **Document parsing:** [hyperparse](#document-parsing-hyperparse) (PDF to Markdown / JSON on the GPU) at `/parse`.
 - **Server tools** (`web_search`, `web_fetch`, `pdf`) run in lion itself, so using one never loads a model.
+
+## Document parsing (hyperparse)
+
+hyperparse is the document parsing API: PDF in, Markdown or JSON out (layout, text, OCR, tables, formulas). lion
+starts `hyperparse_server` on demand like the other servers, on port 11502, and stops the running model server first
+(they share the GPU). Its own API documentation is at `/hyperparse/docs`.
+
+| path | what |
+|---|---|
+| `POST /parse` | the whole document: JSON (`{"pages": [...], "stats": {...}}`), or Markdown with `?format=markdown` |
+| `POST /parse/stream` | NDJSON, one line per page as soon as it is ready |
+| `/hyperparse/...` | the rest of hyperparse's API, without the prefix: `/hyperparse/models`, `/hyperparse/metrics`, `/hyperparse/docs` |
+| `/hyperparse/ui` | its web UI: drop in a PDF, read the Markdown / JSON next to the pages |
+
+The PDF goes in as the raw body, a multipart field `file`, or JSON `{"pdf": "<base64>"}`. Options are query parameters:
+`ocr=auto|all|none`, `dpi`, `formulas`, `tables`, `table_model`, `order`, `markdown`, `extract`.
+
+```sh
+curl --data-binary @doc.pdf -H 'Content-Type: application/pdf' 'http://127.0.0.1:11434/parse?format=markdown'
+```
+
+Measured through lion (RTX 4050 Laptop, 193-page born-digital PDF): 4.9 s when hyperparse has to start (it is ready
+3.3-3.5 s after the start), 1.4 s once it runs. A swap to or from a model server costs about 4-5 s. hyperparse's GPU memory
+peaks at about 3.4 GB in use on the card.
+
+Needs hyperparse installed (`~/.local/bin/hyperparse_server`, from the hyperparse repo's `cmake --install build`) and its
+models prepared once (`hyperparse --prepare-models`, about 12 minutes); a start without them would exceed
+`start_timeout_s`.
 
 ## How a request is served
 
@@ -46,8 +75,15 @@ an internal port (11500, 11501), with `--no-ui --no-tools`. In this repo, `serve
 symlinks to `../liquid-engine` and `../raon-engine`. Add another server by editing that file. A server needs:
 
 - `/health`, answering 200 once it is ready;
-- the OpenAI routes;
+- the OpenAI routes (for its `models`);
 - exit on SIGTERM.
+
+A server can own paths instead of (or besides) models:
+
+- `routes`: paths forwarded to it as they are, whatever the method and body (hyperparse: `/parse`, `/parse/stream`);
+- `mount`: a prefix under which every path goes to it without the prefix (`/hyperparse`);
+- `mount_html_paths`: absolute paths its own HTML pages fetch that lion answers itself at the root (`/models`). They get
+  the prefix in those pages.
 
 `ui_dir` and `tools_dir` take a list of candidates; the first present wins (`webui`, then `build/webui`).
 
@@ -89,6 +125,7 @@ server you start yourself (for example raon-serve on :11435) holds GPU memory th
 - pings while a server starts;
 - a disconnected client does not block the next swap;
 - idle unload;
+- paths owned by a server (a fake hyperparse): raw `/parse` bodies, NDJSON streams, the mount, its HTML paths;
 - the router-mode endpoints and the UI.
 
 ## Brand

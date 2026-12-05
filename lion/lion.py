@@ -6,6 +6,9 @@ demand, one at a time since they share the GPU: a request for a model whose serv
 running server has no request in flight, stops it, starts the other and is then forwarded (streams pass through as
 they arrive). A server with nothing to do for `idle_unload_s` is stopped.
 
+A server can also own paths instead of models: hyperparse (the document parsing API) answers POST /parse and
+/parse/stream as they are, and the rest of its API under /hyperparse/ (the prefix is removed on the way).
+
 The web UI is llama.cpp's (rebranded Lion, `make webui`) in llama-server's router mode: a model picker over every model of
 every server. The server tools (web_search, web_fetch, pdf) run here, so using them never loads a model.
 
@@ -96,8 +99,15 @@ class Backend:
         self.cwd = base
         self.env = {k: str(v) for k, v in cfg.get("env", {}).items()}
         self.port = int(cfg["port"])
-        self.models = cfg["models"]
+        self.models = cfg.get("models", [])
+        # routes: paths this server answers. A path of the OpenAI API (API_POST) goes here when its request names no
+        # model; any other path is forwarded as it is, whatever its method and body (e.g. hyperparse's POST /parse).
         self.routes = cfg.get("routes", [])
+        # mount: a prefix (e.g. "/hyperparse") under which every path goes to this server, without the prefix.
+        # mount_html_paths: absolute paths that the server's own HTML pages fetch (e.g. "/models"); they get the prefix
+        # in those pages, since lion answers them itself at the root.
+        self.mount = (cfg.get("mount") or "").rstrip("/")
+        self.mount_html_paths = cfg.get("mount_html_paths", [])
         self.proc = None
         self.log_path = None
 
@@ -346,7 +356,7 @@ class Gateway:
         self.config_path = os.path.abspath(args.config)
         self.backends = [Backend(b, base) for b in cfg["backends"]]
         self.by_model = {m["id"]: b for b in self.backends for m in b.models}
-        self.default_model = cfg.get("default_model") or self.backends[0].chat_models()[0]["id"]
+        self.default_model = cfg.get("default_model") or next(m["id"] for b in self.backends for m in b.chat_models())
         state = path_of(base, cfg.get("state_dir", "~/.cache/lion"))
         open_log_file(os.path.join(state, "lion.log"))
         self.props_path = os.path.join(state, "props.json")
@@ -438,6 +448,15 @@ class Gateway:
                                       "server": b.name, "running": self.fleet.running(b)}})
         return {"object": "list", "data": data}
 
+    def path_backend(self, path):
+        """(backend, upstream path) for a path some server owns outside the OpenAI API (routes, mount), else None."""
+        for b in self.backends:
+            if path in b.routes and path not in API_POST:
+                return b, path
+            if b.mount and (path == b.mount or path.startswith(b.mount + "/")):
+                return b, path[len(b.mount):] or "/"
+        return None
+
     def backend_for(self, path, body):
         mid = body.get("model") if isinstance(body, dict) else None
         if mid:
@@ -513,6 +532,8 @@ def make_handler(gw):
                 return self.send_json([])
             if p == "/models/sse":
                 return self.keepalive_sse()
+            if gw.path_backend(p):
+                return self.proxy_path(u, b"")
             return self.static(p)
 
         # -- POST
@@ -526,6 +547,8 @@ def make_handler(gw):
                 return self.send_json([])
             if p in ("/models/load", "/models/unload"):
                 return self.send_json({"success": True})
+            if p not in API_POST and gw.path_backend(p):
+                return self.proxy_path(u, raw)
             if p not in API_POST:
                 return self.send_error_json(404, "not found: " + p)
             try:
@@ -536,6 +559,25 @@ def make_handler(gw):
             if b is None:
                 return self.send_error_json(404, err)
             self.proxy(b, raw, stream=isinstance(body, dict) and bool(body.get("stream")))
+
+        def do_PUT(self):
+            self.other_method()
+
+        def do_DELETE(self):
+            self.other_method()
+
+        def other_method(self):   # PUT / DELETE: only paths a server owns (e.g. /hyperparse/models/idle_unload)
+            u = urllib.parse.urlparse(self.path)
+            raw = self.body()
+            if gw.path_backend(u.path):
+                return self.proxy_path(u, raw)
+            self.send_error_json(404, "not found: " + u.path)
+
+        def proxy_path(self, u, raw):
+            """Forwards a request to the server that owns its path (routes, mount); body and response as they are."""
+            b, upath = gw.path_backend(u.path)
+            self.proxy(b, raw, upath=upath + ("?" + u.query if u.query else ""),
+                       rewrite=(b.mount, b.mount_html_paths) if b.mount and upath != u.path else None)
 
         def tool_call(self, raw):
             if gw.tools is None or not gw.tools.enabled:
@@ -561,7 +603,10 @@ def make_handler(gw):
             self.send_json(out)
 
         # -- forwarding
-        def proxy(self, b, raw, stream=False):
+        def proxy(self, b, raw, stream=False, upath=None, rewrite=None):
+            """Forwards the request to b (started first if needed) at upath (default: the request's own path).
+            stream: an event stream is expected, so pings are sent while b starts. rewrite: (mount prefix, paths) for
+            the absolute paths in b's HTML pages."""
             sent_head = [False]
 
             def ping():   # while a server starts: open the event stream early and keep it alive
@@ -588,7 +633,8 @@ def make_handler(gw):
                 headers["Content-Length"] = str(len(raw))
                 c = http.client.HTTPConnection("127.0.0.1", b.port, timeout=3600)
                 try:
-                    c.request(self.command, self.path, body=raw if self.command == "POST" else None, headers=headers)
+                    c.request(self.command, upath or self.path, body=raw if self.command not in ("GET", "HEAD") else None,
+                              headers=headers)
                     r = c.getresponse()
                 except OSError as e:
                     return self.fail(sent_head[0], 502, f"{b.name}: {e}")
@@ -605,6 +651,13 @@ def make_handler(gw):
                 length = r.getheader("Content-Length")
                 if length is not None and r.getheader("Transfer-Encoding") is None:
                     data = r.read()
+                    if rewrite and (r.getheader("Content-Type") or "").startswith("text/html"):
+                        prefix, paths = rewrite
+                        text = data.decode("utf-8", "replace")
+                        for path in paths:
+                            for q in "\"'`":
+                                text = text.replace(q + path, q + prefix + path)
+                        data = text.encode()
                     self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
                     self.wfile.write(data)
@@ -698,7 +751,13 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     for b in gw.backends:
-        log(f"server {b.name} (port {b.port}): models {', '.join(m['id'] for m in b.models)}")
+        owns = []
+        if b.models:
+            owns.append("models " + ", ".join(m["id"] for m in b.models))
+        paths = [r for r in b.routes if r not in API_POST] + ([b.mount + "/*"] if b.mount else [])
+        if paths:
+            owns.append("paths " + ", ".join(paths))
+        log(f"server {b.name} (port {b.port}): {'; '.join(owns)}")
     log(f"tools: {', '.join(gw.tools.names()) if gw.tools and gw.tools.enabled else (gw.tools.error if gw.tools else 'off')}")
     log(f"web UI: {gw.ui_dir if os.path.isdir(gw.ui_dir) else 'not built (make webui)'}")
     log(f"idle unload after {gw.fleet.idle:.0f} s; listening on http://{host}:{port}/ (default model {gw.default_model})")

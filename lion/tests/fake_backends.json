@@ -70,6 +70,26 @@
           "n_ctx": 4096
         }
       ]
+    },
+    {
+      "name": "fakeP",
+      "command": [
+        "python3",
+        "fake_backend.py",
+        "--port",
+        "11604",
+        "--name",
+        "fakeP"
+      ],
+      "port": 11604,
+      "routes": [
+        "/parse",
+        "/parse/stream"
+      ],
+      "mount": "/hyperparse",
+      "mount_html_paths": [
+        "/models"
+      ]
     }
   ]
 }

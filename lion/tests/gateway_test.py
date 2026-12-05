@@ -34,7 +34,18 @@ def req(method, path, body=None, timeout=60):
         return r.status, data
 
 
-def stream(model, close_after=None, out=None, close_on_ping=False):
+def raw_req(method, path, body=None, ctype=None, timeout=60):
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=timeout)
+    c.request(method, path, body, {"Content-Type": ctype} if ctype else {})
+    r = c.getresponse()
+    data = r.read()
+    try:
+        return r.status, json.loads(data)
+    except ValueError:
+        return r.status, data
+
+
+def stream(model,close_after=None, out=None, close_on_ping=False):
     """Returns (seconds to first byte, text, events, pings)."""
     c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=60)
     t0 = time.time()
@@ -139,6 +150,33 @@ try:
     s, r = req("POST", "/v1/chat/completions", {"model": "c1", "messages": []})
     check("client gone during a start: the next request is served", s == 200 and r["choices"][0]["message"]["content"] == "fakeC:c1",
           f"HTTP {s} after {time.time() - t:.1f} s")
+    # a server that owns paths instead of models (hyperparse: fakeP): POST /parse with a raw (non-JSON) body swaps it in
+    pdf = b"%PDF-1.7\n\x00\xff binary"
+    s, r = raw_req("POST", "/parse?format=markdown&ocr=all", pdf, "application/pdf")
+    check("POST /parse: raw body to the path's server, path and query kept",
+          s == 200 and r == {"backend": "fakeP", "method": "POST", "path": "/parse?format=markdown&ocr=all", "bytes": len(pdf),
+                             "content_type": "application/pdf"}, r)
+    check("only fakeP runs; not listed as a model", models_running() == {"a1": False, "a2": False, "b1": False, "c1": False})
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=30)
+    c.request("POST", "/parse/stream", pdf, {"Content-Type": "application/pdf"})
+    r = c.getresponse()
+    lines = [json.loads(x) for x in r.read().splitlines()]
+    check("POST /parse/stream: NDJSON passes through", r.getheader("Content-Type") == "application/x-ndjson"
+          and [x["page"] for x in lines] == [0, 1, 2], lines)
+    s, r = raw_req("GET", "/hyperparse/models")
+    check("GET /hyperparse/models -> the server's /models", s == 200 and r.get("path") == "/models" and r.get("backend") == "fakeP", r)
+    s, r = raw_req("PUT", "/hyperparse/models/idle_unload?seconds=5", b"")
+    check("PUT under the mount", s == 200 and r.get("method") == "PUT" and r.get("path") == "/models/idle_unload?seconds=5", r)
+    s, r = raw_req("GET", "/hyperparse")
+    check("the mount itself -> the server's /", s == 200 and r.get("path") == "/", r)
+    s, r = raw_req("GET", "/hyperparse/ui")
+    check("the server's HTML: its absolute /models paths get the mount prefix, /parse stays",
+          r == b'<html><script>fetch("/hyperparse/models"); fetch(`/hyperparse/models/config?det=x`); fetch("/parse/stream?a=1")</script></html>', r)
+    s, m = req("GET", "/models")
+    check("GET /models is still lion's model list", [x["id"] for x in m["data"]] == ["a1", "a2", "b1", "c1"])
+    s, r = req("POST", "/v1/chat/completions", {"model": "a1", "messages": []})
+    check("then a chat swaps back", r["choices"][0]["message"]["content"] == "fakeA:a1")
+    check("PUT elsewhere -> 404", raw_req("PUT", "/v1/models", b"")[0] == 404)
     # idle unload (6 s in this config; the loop checks every 10 s)
     time.sleep(18)
     check("idle server unloaded", not any(models_running().values()), json.dumps(models_running()))
@@ -194,7 +232,7 @@ finally:
     gw2.wait(timeout=30)
     os.close(rfd)
     os.close(wfd)
-    for b in ("fake_backend.py --port 11600", "fake_backend.py --port 11601", "fake_backend.py --port 11603"):
+    for b in ("fake_backend.py --port 11600", "fake_backend.py --port 11601", "fake_backend.py --port 11603", "fake_backend.py --port 11604"):
         subprocess.run(["pkill", "-f", b])   # gw2 was killed: its server may still run
 print(open("/tmp/lion-test-gw.log").read())
 print(f"{len(fails)} failed" if fails else "all passed")
