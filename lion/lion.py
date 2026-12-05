@@ -7,7 +7,8 @@ running server has no request in flight, stops it, starts the other and is then 
 they arrive). A server with nothing to do for `idle_unload_s` is stopped.
 
 A server can also own paths instead of models: hyperparse (the document parsing API) answers POST /parse and
-/parse/stream as they are, and the rest of its API under /hyperparse/ (the prefix is removed on the way).
+/parse/stream as they are, and the rest of its API under /hyperparse/ (the prefix is removed on the way). lion's own
+page for it, GET /parse (parse.html), is served without starting it.
 
 The web UI is llama.cpp's (rebranded Lion, `make webui`) in llama-server's router mode: a model picker over every model of
 every server. The server tools (web_search, web_fetch, pdf) run here, so using them never loads a model.
@@ -104,10 +105,14 @@ class Backend:
         # model; any other path is forwarded as it is, whatever its method and body (e.g. hyperparse's POST /parse).
         self.routes = cfg.get("routes", [])
         # mount: a prefix (e.g. "/hyperparse") under which every path goes to this server, without the prefix.
-        # mount_html_paths: absolute paths that the server's own HTML pages fetch (e.g. "/models"); they get the prefix
-        # in those pages, since lion answers them itself at the root.
         self.mount = (cfg.get("mount") or "").rstrip("/")
-        self.mount_html_paths = cfg.get("mount_html_paths", [])
+        # page: lion's own web page for this server, {"path": "/parse", "file": "parse.html", "instead_of": [...]}.
+        # lion serves the file at path and the server's state at path + "/status", neither starting it; a browser
+        # asking for a path of instead_of (the server's own UI) is sent to the page.
+        page = cfg.get("page") or {}
+        self.page_path = page.get("path")
+        self.page_file = path_of(base, page["file"]) if page.get("file") else None
+        self.page_instead_of = page.get("instead_of", [])
         self.proc = None
         self.log_path = None
 
@@ -457,6 +462,27 @@ class Gateway:
                 return b, path[len(b.mount):] or "/"
         return None
 
+    def page_status(self, b):
+        """The state of b for its page, without starting it: running or starting, which server runs instead (a parse
+        stops it first) and whether it is busy; while b runs, also its GET /models (straight to it, so the page's
+        polling does not count as use and the idle unload still happens)."""
+        with self.fleet.cond:
+            active, ready, starting, want, inflight = (self.fleet.active, self.fleet.ready, self.fleet.starting,
+                                                       self.fleet.want, self.fleet.inflight)
+        st = {"server": b.name, "running": active is b and ready, "starting": starting and want is b, "info": None,
+              "active": {"name": active.name, "models": [m["id"] for m in active.chat_models()], "busy": inflight > 0}
+              if active is not None and ready else None}
+        if st["running"]:
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", b.port, timeout=2)
+                c.request("GET", "/models")
+                r = c.getresponse()
+                if r.status == 200:
+                    st["info"] = json.loads(r.read())
+            except (OSError, ValueError):
+                pass
+        return st
+
     def backend_for(self, path, body):
         mid = body.get("model") if isinstance(body, dict) else None
         if mid:
@@ -532,6 +558,13 @@ def make_handler(gw):
                 return self.send_json([])
             if p == "/models/sse":
                 return self.keepalive_sse()
+            for b in gw.backends:
+                if b.page_path and p == b.page_path:
+                    return self.send_file(b.page_file, "text/html; charset=utf-8")
+                if b.page_path and p == b.page_path + "/status":
+                    return self.send_json(gw.page_status(b))
+                if p in b.page_instead_of and "text/html" in (self.headers.get("Accept") or ""):
+                    return self.redirect(b.page_path)
             if gw.path_backend(p):
                 return self.proxy_path(u, b"")
             return self.static(p)
@@ -576,8 +609,26 @@ def make_handler(gw):
         def proxy_path(self, u, raw):
             """Forwards a request to the server that owns its path (routes, mount); body and response as they are."""
             b, upath = gw.path_backend(u.path)
-            self.proxy(b, raw, upath=upath + ("?" + u.query if u.query else ""),
-                       rewrite=(b.mount, b.mount_html_paths) if b.mount and upath != u.path else None)
+            self.proxy(b, raw, upath=upath + ("?" + u.query if u.query else ""))
+
+        def send_file(self, path, ctype):
+            try:
+                with open(path, "rb") as f:
+                    data = f.read()
+            except (OSError, TypeError) as e:
+                return self.send_error_json(404, f"page not found: {e}")
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+            self.wfile.write(data)
+
+        def redirect(self, to):
+            self.send_response(302)
+            self.send_header("Location", to)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
         def tool_call(self, raw):
             if gw.tools is None or not gw.tools.enabled:
@@ -603,10 +654,9 @@ def make_handler(gw):
             self.send_json(out)
 
         # -- forwarding
-        def proxy(self, b, raw, stream=False, upath=None, rewrite=None):
+        def proxy(self, b, raw, stream=False, upath=None):
             """Forwards the request to b (started first if needed) at upath (default: the request's own path).
-            stream: an event stream is expected, so pings are sent while b starts. rewrite: (mount prefix, paths) for
-            the absolute paths in b's HTML pages."""
+            stream: an event stream is expected, so pings are sent while b starts."""
             sent_head = [False]
 
             def ping():   # while a server starts: open the event stream early and keep it alive
@@ -651,13 +701,6 @@ def make_handler(gw):
                 length = r.getheader("Content-Length")
                 if length is not None and r.getheader("Transfer-Encoding") is None:
                     data = r.read()
-                    if rewrite and (r.getheader("Content-Type") or "").startswith("text/html"):
-                        prefix, paths = rewrite
-                        text = data.decode("utf-8", "replace")
-                        for path in paths:
-                            for q in "\"'`":
-                                text = text.replace(q + path, q + prefix + path)
-                        data = text.encode()
                     self.send_header("Content-Length", str(len(data)))
                     self.end_headers()
                     self.wfile.write(data)
@@ -757,6 +800,8 @@ def main():
         paths = [r for r in b.routes if r not in API_POST] + ([b.mount + "/*"] if b.mount else [])
         if paths:
             owns.append("paths " + ", ".join(paths))
+        if b.page_path:
+            owns.append(f"page {b.page_path}")
         log(f"server {b.name} (port {b.port}): {'; '.join(owns)}")
     log(f"tools: {', '.join(gw.tools.names()) if gw.tools and gw.tools.enabled else (gw.tools.error if gw.tools else 'off')}")
     log(f"web UI: {gw.ui_dir if os.path.isdir(gw.ui_dir) else 'not built (make webui)'}")

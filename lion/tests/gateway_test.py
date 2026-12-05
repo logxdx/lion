@@ -150,7 +150,15 @@ try:
     s, r = req("POST", "/v1/chat/completions", {"model": "c1", "messages": []})
     check("client gone during a start: the next request is served", s == 200 and r["choices"][0]["message"]["content"] == "fakeC:c1",
           f"HTTP {s} after {time.time() - t:.1f} s")
-    # a server that owns paths instead of models (hyperparse: fakeP): POST /parse with a raw (non-JSON) body swaps it in
+    # a server that owns paths instead of models (hyperparse: fakeP). Its page (GET /parse) and status never start it.
+    s, r = raw_req("GET", "/parse")
+    check("GET /parse: lion's parse page", s == 200 and b"<title>Lion \xc2\xb7 Parse</title>" in r, s)
+    s, st = raw_req("GET", "/parse/status")
+    check("page status: not running, names the server a parse would stop",
+          st == {"server": "fakeP", "running": False, "starting": False, "info": None,
+                 "active": {"name": "fakeC", "models": ["c1"], "busy": False}}, st)
+    check("page + status started nothing", models_running()["c1"] is True)
+    # POST /parse with a raw (non-JSON) body swaps it in
     pdf = b"%PDF-1.7\n\x00\xff binary"
     s, r = raw_req("POST", "/parse?format=markdown&ocr=all", pdf, "application/pdf")
     check("POST /parse: raw body to the path's server, path and query kept",
@@ -167,11 +175,19 @@ try:
     check("GET /hyperparse/models -> the server's /models", s == 200 and r.get("path") == "/models" and r.get("backend") == "fakeP", r)
     s, r = raw_req("PUT", "/hyperparse/models/idle_unload?seconds=5", b"")
     check("PUT under the mount", s == 200 and r.get("method") == "PUT" and r.get("path") == "/models/idle_unload?seconds=5", r)
+    s, st = raw_req("GET", "/parse/status")
+    check("page status while running: the server's own /models", st.get("running") is True and st["active"]["name"] == "fakeP"
+          and (st.get("info") or {}).get("path") == "/models", st)
     s, r = raw_req("GET", "/hyperparse")
     check("the mount itself -> the server's /", s == 200 and r.get("path") == "/", r)
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=30)
+    c.request("GET", "/hyperparse/ui", headers={"Accept": "text/html,application/xhtml+xml"})
+    r = c.getresponse()
+    r.read()
+    check("a browser asking for the server's own UI is sent to lion's page", r.status == 302 and r.getheader("Location") == "/parse",
+          f"{r.status} {r.getheader('Location')}")
     s, r = raw_req("GET", "/hyperparse/ui")
-    check("the server's HTML: its absolute /models paths get the mount prefix, /parse stays",
-          r == b'<html><script>fetch("/hyperparse/models"); fetch(`/hyperparse/models/config?det=x`); fetch("/parse/stream?a=1")</script></html>', r)
+    check("an API client still gets the server's /ui", s == 200 and r.startswith(b"<html>"), s)
     s, m = req("GET", "/models")
     check("GET /models is still lion's model list", [x["id"] for x in m["data"]] == ["a1", "a2", "b1", "c1"])
     s, r = req("POST", "/v1/chat/completions", {"model": "a1", "messages": []})

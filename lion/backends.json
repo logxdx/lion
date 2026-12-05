@@ -38,7 +38,7 @@
       "port": 11502,
       "routes": ["/parse", "/parse/stream"],
       "mount": "/hyperparse",
-      "mount_html_paths": ["/models"]
+      "page": {"path": "/parse", "file": "parse.html", "instead_of": ["/hyperparse", "/hyperparse/", "/hyperparse/ui"]}
     }
   ]
 }

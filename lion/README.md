@@ -14,7 +14,8 @@ when a request needs one of its models and stops after 10 minutes idle. Only one
 
 - **Web UI:** llama.cpp's chat UI (MIT), branded **Lion**. It runs in llama-server's router mode, so it shows a
   model picker over all models.
-- **Document parsing:** [hyperparse](#document-parsing-hyperparse) (PDF to Markdown / JSON on the GPU) at `/parse`.
+- **Document parsing:** [hyperparse](#document-parsing-hyperparse) (PDF to Markdown / JSON on the GPU): the page
+  `http://127.0.0.1:11434/parse`, the API at `POST /parse`.
 - **Server tools** (`web_search`, `web_fetch`, `pdf`) run in lion itself, so using one never loads a model.
 
 ## Document parsing (hyperparse)
@@ -25,10 +26,20 @@ starts `hyperparse_server` on demand like the other servers, on port 11502, and 
 
 | path | what |
 |---|---|
+| `GET /parse` | the parse page (`parse.html`): drop in a PDF, pick the options, read the result next to the pages |
+| `GET /parse/status` | the page's status: whether hyperparse runs (then its `/models`), which server a parse would stop |
 | `POST /parse` | the whole document: JSON (`{"pages": [...], "stats": {...}}`), or Markdown with `?format=markdown` |
 | `POST /parse/stream` | NDJSON, one line per page as soon as it is ready |
 | `/hyperparse/...` | the rest of hyperparse's API, without the prefix: `/hyperparse/models`, `/hyperparse/metrics`, `/hyperparse/docs` |
-| `/hyperparse/ui` | its web UI: drop in a PDF, read the Markdown / JSON next to the pages |
+
+**The parse page** is hyperparse's own web UI in Lion's look, served by lion. Opening it starts nothing: its status comes
+from lion, and hyperparse starts at the first Parse. The status line says when a parse would stop a running model
+server. The page shows the PDF beside the parsed pages, scrolled together, and the rendered Markdown, the raw
+Markdown, the JSON and any extracted images, each to copy or download. The PDF preview (pdf.js) and math (KaTeX)
+load from jsDelivr; offline, the browser's PDF viewer and raw TeX are shown instead. The OCR model switch of
+hyperparse's UI is left out, since a switch would last only until lion stops hyperparse. A browser opening
+hyperparse's own UI (`/hyperparse`, `/hyperparse/ui`) is sent to `/parse`. Through lion, that UI's status polling would
+start hyperparse every 5 s.
 
 The PDF goes in as the raw body, a multipart field `file`, or JSON `{"pdf": "<base64>"}`. Options are query parameters:
 `ocr=auto|all|none`, `dpi`, `formulas`, `tables`, `table_model`, `order`, `markdown`, `extract`.
@@ -82,8 +93,9 @@ A server can own paths instead of (or besides) models:
 
 - `routes`: paths forwarded to it as they are, whatever the method and body (hyperparse: `/parse`, `/parse/stream`);
 - `mount`: a prefix under which every path goes to it without the prefix (`/hyperparse`);
-- `mount_html_paths`: absolute paths its own HTML pages fetch that lion answers itself at the root (`/models`). They get
-  the prefix in those pages.
+- `page`: lion's own page for it, `{"path", "file", "instead_of"}`. lion serves the file at `path` and the server's
+  state at `path/status`, neither of which starts it. A browser asking for a path in `instead_of` is redirected to the
+  page.
 
 `ui_dir` and `tools_dir` take a list of candidates; the first present wins (`webui`, then `build/webui`).
 
@@ -104,6 +116,7 @@ the Settings dialog stays the user's own. A browser that used the UI before keep
 ~/lion/
   serve.sh  lion.py  backends.json  README.md    the gateway
   system_prompt.md                              the web UI's default system message (editable)
+  parse.html                                    the parse page (hyperparse)
   webui/                                        the Lion web UI
   tools/webtools/                               web_search, web_fetch, pdf (one copy, shared)
   servers/liquine/                              liquid-server, liquid, its web UI; serve.sh  (liquid-serve)
@@ -125,7 +138,8 @@ server you start yourself (for example raon-serve on :11435) holds GPU memory th
 - pings while a server starts;
 - a disconnected client does not block the next swap;
 - idle unload;
-- paths owned by a server (a fake hyperparse): raw `/parse` bodies, NDJSON streams, the mount, its HTML paths;
+- paths owned by a server (a fake hyperparse): raw `/parse` bodies, NDJSON streams, the mount, the parse page and
+  its status (neither starts the server), the redirect from the server's own UI;
 - the router-mode endpoints and the UI.
 
 ## Brand

@@ -1,0 +1,667 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lion · Parse</title>
+<link rel="icon" href="/favicon.ico" sizes="48x48">
+<link rel="icon" href="/favicon.svg" sizes="any" type="image/svg+xml">
+<!-- lion's document parsing page (GET /parse): hyperparse's web UI (hyperparse/hp/server/ui/index.html), in Lion's
+     monochrome look, with its status from lion (GET /parse/status, which never starts hyperparse) instead of
+     hyperparse's /models, and without the OCR model switch (it would last only until lion stops hyperparse). -->
+<style>
+:root {
+  --bg: #fafafa; --panel: #ffffff; --text: #111111; --muted: #6b6b6b; --line: #e5e5e5;
+  --accent: #111111; --on-accent: #fafafa; --accent-soft: #f0f0f0; --ok: #2b8a3e; --warn: #a16207; --err: #c92a2a;
+  --code: #f4f4f4; --shadow: 0 1px 2px rgba(0, 0, 0, .05);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0a0a0a; --panel: #171717; --text: #fafafa; --muted: #a3a3a3; --line: #2a2a2a;
+    --accent: #fafafa; --on-accent: #111111; --accent-soft: #262626; --ok: #69db7c; --warn: #f2c94c; --err: #ff6b6b;
+    --code: #1f1f1f; --shadow: none;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body {
+  background: var(--bg); color: var(--text);
+  font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  display: flex; flex-direction: column;
+}
+header {
+  display: flex; align-items: center; gap: 16px; padding: 10px 20px;
+  border-bottom: 1px solid var(--line); background: var(--panel);
+}
+header h1 { font-size: 16px; margin: 0; letter-spacing: .2px; display: flex; align-items: center; gap: 8px; }
+header h1 span { color: var(--muted); font-weight: 400; white-space: nowrap; }
+@media (max-width: 1180px) { header h1 span { display: none; } }
+header h1 svg { width: 22px; height: 22px; fill: var(--text); }
+header nav a { color: var(--muted); text-decoration: none; padding: 4px 10px; border-radius: 6px; }
+header nav a:hover { background: var(--accent-soft); color: var(--text); }
+header nav a.here { color: var(--text); font-weight: 600; }
+@media (max-width: 860px) { header { flex-wrap: wrap; padding: 10px 16px; } main { padding: 12px 16px; } }
+#status { margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.pill {
+  font-size: 12px; padding: 2px 10px; border-radius: 999px; border: 1px solid var(--line);
+  color: var(--muted); white-space: nowrap;
+}
+.pill.ok { color: var(--ok); } .pill.warn { color: var(--warn); } .pill.err { color: var(--err); }
+main { flex: 1; display: grid; grid-template-columns: 320px 1fr; gap: 16px; padding: 16px 20px; min-height: 0; }
+@media (max-width: 860px) { main { grid-template-columns: 1fr; } }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow); }
+aside { display: flex; flex-direction: column; gap: 16px; min-height: 0; }
+#drop {
+  padding: 26px 16px; text-align: center; border: 1.5px dashed var(--line); border-radius: 10px;
+  cursor: pointer; transition: border-color .15s, background .15s; color: var(--muted);
+}
+#drop.over, #drop:hover { border-color: var(--accent); background: var(--accent-soft); }
+#drop strong { color: var(--text); display: block; margin-bottom: 4px; font-weight: 600; }
+#fname { margin-top: 8px; color: var(--text); word-break: break-all; }
+.opts { padding: 14px 16px; display: grid; gap: 10px; }
+.opts label { display: flex; align-items: center; justify-content: space-between; gap: 10px; color: var(--muted); }
+select, input[type=number] {
+  background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 6px;
+  padding: 4px 8px; font: inherit; width: 110px;
+}
+button {
+  font: inherit; border-radius: 8px; border: 1px solid var(--line); background: var(--panel);
+  color: var(--text); padding: 7px 12px; cursor: pointer;
+}
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+button:disabled { opacity: .5; cursor: default; }
+#go { width: 100%; padding: 9px; }
+.stats { padding: 14px 16px; display: grid; grid-template-columns: 1fr 1fr; gap: 10px 12px; }
+.stat .k { color: var(--muted); font-size: 12px; }
+.stat .v { font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.bar { grid-column: 1 / -1; height: 6px; background: var(--code); border-radius: 99px; overflow: hidden; }
+.bar > div { height: 100%; width: 0; background: var(--accent); transition: width .2s; }
+#msg { grid-column: 1 / -1; color: var(--muted); font-size: 12px; min-height: 18px; }
+#msg.err { color: var(--err); }
+section.out { display: flex; flex-direction: column; min-height: 0; }
+.tabs { display: flex; gap: 4px; padding: 8px 10px; border-bottom: 1px solid var(--line); align-items: center; }
+.tab { border: none; background: none; color: var(--muted); padding: 6px 10px; border-radius: 6px; }
+.tab.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.tabs .spacer { flex: 1; }
+.tabs .chk { display: flex; align-items: center; gap: 5px; color: var(--muted); font-size: 13px; margin-right: 6px; cursor: pointer; }
+.tabs .chk input { margin: 0; accent-color: var(--accent); }
+.tabs .chk.off { opacity: .45; cursor: default; }
+.panes { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr); min-height: 0; }
+.panes.split { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+@media (max-width: 860px) { .panes.split { grid-template-columns: minmax(0, 1fr); grid-template-rows: 55vh auto; } }
+#pdf { overflow: auto; padding: 16px; min-height: 300px; background: var(--code); border-right: 1px solid var(--line); }
+#pdf .empty { margin-top: 60px; }
+.pdfpage {
+  position: relative; width: 100%; max-width: 920px; margin: 0 auto 14px; background: #fff;
+  box-shadow: 0 1px 3px rgba(16, 24, 40, .18); border-radius: 2px; overflow: hidden;
+}
+.pdfpage canvas { display: block; width: 100%; height: 100%; }
+.pdfpage .pno {
+  position: absolute; top: 6px; right: 8px; font-size: 11px; color: #475467;
+  background: rgba(255, 255, 255, .85); border: 1px solid #e3e6eb; border-radius: 99px; padding: 0 7px;
+}
+.pdfpage.current { outline: 2px solid var(--accent); outline-offset: 2px; }
+#pdf iframe { width: 100%; height: 100%; min-height: 70vh; border: 0; background: #fff; border-radius: 4px; }
+#pdf .note { color: var(--muted); font-size: 12px; margin: 0 0 8px; }
+#view { overflow: auto; padding: 22px 28px; min-height: 300px; }
+#view.mono { font: 12.5px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; word-break: break-word; }
+#view.mono .mdpage { margin: 0; }
+.empty { color: var(--muted); text-align: center; margin-top: 80px; }
+.page-sep {
+  display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 12px; margin: 28px 0 14px;
+}
+.page-sep::after { content: ""; flex: 1; border-top: 1px solid var(--line); }
+.page-sep .route { border: 1px solid var(--line); border-radius: 99px; padding: 0 8px; }
+.md { max-width: 900px; }
+.md h1, .md h2, .md h3, .md h4 { line-height: 1.25; margin: 1.2em 0 .5em; }
+.md h1 { font-size: 1.6em; } .md h2 { font-size: 1.35em; } .md h3 { font-size: 1.15em; }
+.md p { margin: .6em 0; }
+.md code { background: var(--code); padding: 1px 5px; border-radius: 4px; font-size: .92em; }
+.md pre { background: var(--code); padding: 12px; border-radius: 8px; overflow: auto; }
+.md pre code { background: none; padding: 0; }
+.md table { border-collapse: collapse; margin: 12px 0; font-size: 13px; display: block; overflow-x: auto; }
+.md th, .md td { border: 1px solid var(--line); padding: 4px 8px; vertical-align: top; }
+.md th { background: var(--code); }
+.md .math-display { overflow-x: auto; margin: 12px 0; text-align: center; }
+.md .math-raw { font-family: ui-monospace, monospace; background: var(--code); padding: 1px 5px; border-radius: 4px; }
+.md .fail { color: var(--err); }
+.md img.xpic { display: block; max-width: 100%; margin: 12px 0; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
+.gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 14px; }
+.gallery figure { margin: 0; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--panel); }
+.gallery .thumb { background: #fff; display: flex; align-items: center; justify-content: center; height: 170px; padding: 6px; }
+.gallery img { max-width: 100%; max-height: 100%; object-fit: contain; }
+.gallery figcaption { display: flex; justify-content: space-between; gap: 8px; padding: 6px 10px; font-size: 12px; color: var(--muted); }
+.gallery figcaption a { color: var(--accent); text-decoration: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1><svg viewBox="0 0 600 600" aria-hidden="true"><path fill-rule="evenodd" d="M245.2 104.5A60 60 0 0 1 354.8 104.5A60 60 0 0 1 449.7 159.3A60 60 0 0 1 504.5 254.2A60 60 0 0 1 504.5 363.8A60 60 0 0 1 449.7 458.7A60 60 0 0 1 354.8 513.5A60 60 0 0 1 245.2 513.5A60 60 0 0 1 150.3 458.7A60 60 0 0 1 95.5 363.8A60 60 0 0 1 95.5 254.2A60 60 0 0 1 150.3 159.3A60 60 0 0 1 245.2 104.5ZM164 309A136 136 0 1 0 436 309A136 136 0 1 0 164 309Z"/><path d="M192 309A108 108 0 1 1 408 309A108 108 0 1 1 192 309Z"/></svg>Lion <span>Parse · PDF → Markdown with hyperparse</span></h1>
+  <nav><a href="/">Chat</a><a href="/parse" class="here">Parse</a></nav>
+  <div id="status"><span class="pill">connecting…</span></div>
+</header>
+<main>
+  <aside>
+    <div class="card" style="padding:12px">
+      <div id="drop" tabindex="0">
+        <strong>Drop a PDF here</strong>or click to choose a file
+        <div id="fname"></div>
+      </div>
+      <input id="file" type="file" accept="application/pdf,.pdf" hidden>
+    </div>
+    <div class="card opts">
+      <label>OCR
+        <select id="ocr">
+          <option value="auto" selected>auto</option>
+          <option value="all">every page</option>
+          <option value="none">off</option>
+        </select>
+      </label>
+      <label>OCR render DPI <input id="dpi" type="number" min="36" max="600" step="10" value="150"></label>
+      <label>Formulas
+        <select id="formulas"><option value="1" selected>on</option><option value="0">off</option></select>
+      </label>
+      <label>Tables
+        <select id="tables" title="auto: the table-cell detector for ruled tables, LayoutNet for the others">
+          <option value="auto" selected>auto</option><option value="layoutnet">LayoutNet</option>
+          <option value="cells">cell detector</option><option value="off">text geometry</option>
+        </select>
+      </label>
+      <label>Reading order
+        <select id="order"><option value="1" selected>OrderNet</option><option value="0">XY-cut</option></select>
+      </label>
+      <label title="Save layout regions as images: pictures (incl. charts), chemical structures and stamps; tables; formulas">Extract as images
+        <select id="extract">
+          <option value="" selected>none</option>
+          <option value="images">pictures</option>
+          <option value="tables">tables</option>
+          <option value="formulas">formulas</option>
+          <option value="images,tables">pictures + tables</option>
+          <option value="all">all three</option>
+        </select>
+      </label>
+      <button id="go" class="primary" disabled>Parse</button>
+    </div>
+    <div class="card stats">
+      <div class="stat"><div class="k">Pages</div><div class="v" id="s-pages">–</div></div>
+      <div class="stat"><div class="k">Pages / s</div><div class="v" id="s-rate">–</div></div>
+      <div class="stat"><div class="k">Time</div><div class="v" id="s-time">–</div></div>
+      <div class="stat"><div class="k">OCR pages</div><div class="v" id="s-ocr">–</div></div>
+      <div class="bar"><div id="progress"></div></div>
+      <div id="msg"></div>
+    </div>
+  </aside>
+  <section class="card out">
+    <div class="tabs">
+      <button class="tab active" data-tab="preview">Preview</button>
+      <button class="tab" data-tab="markdown">Markdown</button>
+      <button class="tab" data-tab="json">JSON</button>
+      <button class="tab" data-tab="images" id="tab-images" hidden>Images</button>
+      <span class="spacer"></span>
+      <label class="chk off" title="Show the uploaded PDF beside the output"><input type="checkbox" id="showpdf" checked disabled> PDF</label>
+      <label class="chk off" title="Scroll the PDF and the output together, page by page"><input type="checkbox" id="sync" checked disabled> Sync scroll</label>
+      <button id="copy" disabled>Copy</button>
+      <button id="dl" disabled>Download</button>
+    </div>
+    <div class="panes" id="panes">
+      <div id="pdf" hidden></div>
+      <div id="view"><div class="empty">Parsed pages appear here as they finish.</div></div>
+    </div>
+  </section>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const state = { file: null, pages: [], total: 0, stats: null, tab: "preview", running: false, t0: 0 };
+
+// ── status bar ────────────────────────────────────────────────────────────
+function pill(text, cls = "") { const s = document.createElement("span"); s.className = "pill " + cls; s.textContent = text; return s; }
+const gib = (mib) => (mib / 1024).toFixed(1) + " GB";
+// From lion (GET /parse/status), which never starts hyperparse: whether it runs (then also its GET /models), and which
+// server runs instead (a parse stops that one first: they share the GPU).
+let lionStatus = null;
+async function refreshStatus() {
+  const box = $("status");
+  try {
+    const s = lionStatus = await (await fetch("/parse/status")).json();
+    const items = [];
+    const other = s.active && s.active.name !== s.server ? s.active : null;
+    if (s.running) items.push(pill(`${s.server} running`, "ok"));
+    else if (s.starting && !other) items.push(pill(`${s.server} starting…`, "warn"));
+    else items.push(pill(`${s.server} not running · starts on the first parse`));
+    if (other) {
+      const what = other.models.length ? `${other.name} (${other.models.join(", ")})` : other.name;
+      items.push(pill(`parsing stops ${what}` + (other.busy ? " after its current request" : ""), "warn"));
+    }
+    const m = s.info || {};
+    const g = m.gpu;
+    if (g && g.name) items.push(pill(`${g.name} · ${gib(g.total_mib)}`));
+    if (g && g.left_out && g.left_out.length) items.push(pill(`low GPU memory: no ${g.left_out.join(", ")}`, "warn"));
+    if (g && g.used_mib) items.push(pill(`GPU ${gib(g.used_mib)} used`));
+    const q = m.queue || {};
+    if (q.running || q.waiting) items.push(pill(`queue ${q.running} running · ${q.waiting} waiting`, "warn"));
+    const c = m.config || {};
+    if (c.det_model) items.push(pill(`OCR: ${c.det_model} det · ${c.rec_model} rec`));
+    box.replaceChildren(...items);
+  } catch (e) {
+    lionStatus = null;
+    box.replaceChildren(pill("lion unreachable", "err"));
+  }
+}
+
+refreshStatus();
+setInterval(() => { if (!state.running) refreshStatus(); }, 5000);
+
+// ── file choice ───────────────────────────────────────────────────────────
+const drop = $("drop");
+function choose(f) {
+  if (!f) return;
+  state.file = f;
+  $("fname").textContent = `${f.name} · ${(f.size / 1048576).toFixed(1)} MB`;
+  $("go").disabled = state.running;
+  if (!state.running) { state.pages = []; state.total = 0; state.stats = null; updateStats(); render(); }
+  showPdf(f);
+}
+drop.addEventListener("click", () => $("file").click());
+drop.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") $("file").click(); });
+$("file").addEventListener("change", (e) => choose(e.target.files[0]));
+["dragenter", "dragover"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add("over"); }));
+["dragleave", "drop"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove("over"); }));
+drop.addEventListener("drop", (e) => choose(e.dataTransfer.files[0]));
+document.addEventListener("dragover", (e) => e.preventDefault());
+document.addEventListener("drop", (e) => { e.preventDefault(); if (e.dataTransfer.files[0]) choose(e.dataTransfer.files[0]); });
+
+// ── parsing (NDJSON stream) ───────────────────────────────────────────────
+function setMsg(text, err = false) { $("msg").textContent = text; $("msg").className = err ? "err" : ""; }
+function updateStats() {
+  const done = state.pages.filter(Boolean).length;
+  const secs = state.stats ? state.stats.wall_ms / 1000 : state.running ? (performance.now() - state.t0) / 1000 : 0;
+  $("s-pages").textContent = state.total ? `${done} / ${state.total}` : (done || "–");
+  $("s-time").textContent = secs ? secs.toFixed(secs < 10 ? 2 : 1) + " s" : "–";
+  $("s-rate").textContent = done && secs ? (done / secs).toFixed(1) : "–";
+  const ocr = state.pages.filter((p) => p && p.route && p.route !== "native").length;
+  $("s-ocr").textContent = done ? ocr : "–";
+  $("progress").style.width = state.total ? (100 * done / state.total) + "%" : "0";
+}
+
+$("go").addEventListener("click", async () => {
+  if (!state.file || state.running) return;
+  Object.assign(state, { pages: [], total: 0, stats: null, running: true, t0: performance.now() });
+  $("go").disabled = true; $("copy").disabled = true; $("dl").disabled = true;
+  const s = lionStatus;
+  const other = s && s.active && s.active.name !== s.server ? s.active : null;
+  setMsg(s && !s.running ? `starting ${s.server}${other ? ` (stopping ${other.name}${other.busy ? " after its current request" : ""})` : ""}…`
+                         : "uploading…");
+  updateStats(); render();
+  const tables = $("tables").value;
+  const q = new URLSearchParams({ ocr: $("ocr").value, dpi: $("dpi").value, formulas: $("formulas").value,
+                                  tables: tables === "off" ? "0" : "1", order: $("order").value });
+  if (tables !== "off") q.set("table_model", tables);
+  if ($("extract").value) q.set("extract", $("extract").value);
+  let timer = setInterval(updateStats, 250);
+  try {
+    const resp = await fetch("/parse/stream?" + q, { method: "POST", headers: { "Content-Type": "application/pdf" }, body: state.file });
+    if (!resp.ok) {
+      let m = resp.status + " " + resp.statusText;
+      try { const j = await resp.json(); if (j.error) m = j.error.message || j.error.code; } catch (_) {}
+      throw new Error(m);
+    }
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "", dirty = false;
+    const flush = () => { if (dirty) { render(); dirty = false; } };
+    const renderTimer = setInterval(flush, 300);
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let nl;
+        while ((nl = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, nl).trim(); buf = buf.slice(nl + 1);
+          if (!line) continue;
+          const ev = JSON.parse(line);
+          if (ev.event === "meta") { state.total = ev.pages; setMsg(`parsing ${ev.pages} pages…`); }
+          else if (ev.event === "page" || ev.event === "page_error") { state.pages[ev.page] = ev; dirty = true; }
+          else if (ev.event === "end") { state.stats = ev.stats; }
+          else if (ev.event === "error") throw new Error(ev.message || ev.code);
+        }
+      }
+    } finally { clearInterval(renderTimer); flush(); }
+    const s = state.stats;
+    if (s) {
+      const r = s.routes || {};
+      setMsg(`done · ${r.native || 0} text layer, ${r.partial || 0} partial OCR, ${r.full_ocr || 0} full OCR` +
+             (s.failed ? ` · ${s.failed} failed` : "") + (s.load_ms > 1 ? ` · model load ${(s.load_ms / 1000).toFixed(1)} s` : ""));
+    }
+    $("copy").disabled = false; $("dl").disabled = false;
+  } catch (e) {
+    setMsg(e.message || String(e), true);
+  } finally {
+    clearInterval(timer);
+    state.running = false;
+    $("go").disabled = !state.file;
+    updateStats(); render(); refreshStatus();
+  }
+});
+
+// ── output views ──────────────────────────────────────────────────────────
+document.querySelectorAll(".tab").forEach((b) => b.addEventListener("click", () => {
+  document.querySelectorAll(".tab").forEach((x) => x.classList.toggle("active", x === b));
+  state.tab = b.dataset.tab; render();
+}));
+const ordered = () => state.pages.filter(Boolean).sort((a, b) => a.page - b.page);
+const pageMarkdown = (p) => p.event === "page_error" || p.error
+  ? `<!-- page ${p.page + 1}: failed: ${p.error} -->` : `<!-- page ${p.page + 1} -->\n\n${p.markdown || ""}`;
+function documentMarkdown() { return ordered().map(pageMarkdown).join("\n\n"); }
+function documentJson(forView = false) {
+  const pages = ordered().map(({ event, ...p }) => !forView || !p.images ? p
+    : { ...p, images: p.images.map(({ png_base64, ...im }) => ({ ...im, png_base64: `<${png_base64.length} base64 characters>` })) });
+  return JSON.stringify({ pages, stats: state.stats }, null, 2);
+}
+// Extracted images of the parsed pages: file name -> data URI (the stream carries them as base64).
+function imageMap() {
+  const m = new Map();
+  for (const p of ordered()) for (const im of p.images || []) m.set(im.file, "data:image/png;base64," + im.png_base64);
+  return m;
+}
+let images = new Map();
+function renderGallery(view, pages) {
+  view.className = "";
+  const g = document.createElement("div"); g.className = "gallery";
+  for (const p of pages)
+    for (const im of p.images || []) {
+      const f = document.createElement("figure"); f.dataset.page = p.page;
+      const t = document.createElement("div"); t.className = "thumb";
+      const img = document.createElement("img"); img.src = images.get(im.file); img.alt = im.kind; img.loading = "lazy";
+      t.appendChild(img);
+      const c = document.createElement("figcaption");
+      const a = document.createElement("a"); a.href = img.src; a.download = im.file; a.textContent = "download";
+      c.append(`p${p.page + 1} · ${im.kind} · ${im.w}×${im.h}`, a);
+      f.append(t, c); g.appendChild(f);
+    }
+  if (!g.children.length) g.innerHTML = '<div class="empty">No images extracted (choose "Extract as images" and parse again).</div>';
+  view.replaceChildren(g);
+}
+function render() {
+  const view = $("view");
+  const pages = ordered();
+  images = imageMap();
+  $("tab-images").hidden = !images.size && state.tab !== "images";
+  if (!pages.length) {
+    view.className = "";
+    view.innerHTML = `<div class="empty">${state.running ? "waiting for the first page…" : "Parsed pages appear here as they finish."}</div>`;
+    return;
+  }
+  if (state.tab === "markdown") {
+    view.className = "mono";
+    view.replaceChildren(...pages.map((p, i) => {
+      const d = document.createElement("div"); d.className = "mdpage"; d.dataset.page = p.page;
+      d.textContent = pageMarkdown(p) + (i + 1 < pages.length ? "\n\n" : "");
+      return d;
+    }));
+    return;
+  }
+  if (state.tab === "json") { view.className = "mono"; view.textContent = documentJson(true); return; }
+  if (state.tab === "images") return renderGallery(view, pages);
+  view.className = "";
+  const root = document.createElement("div"); root.className = "md";
+  for (const p of pages) {
+    const sep = document.createElement("div"); sep.className = "page-sep"; sep.dataset.page = p.page;
+    sep.innerHTML = `<span>page ${p.page + 1}</span>`;
+    if (p.route) { const r = document.createElement("span"); r.className = "route"; r.textContent = p.route.replace("_", " "); sep.appendChild(r); }
+    root.appendChild(sep);
+    const body = document.createElement("div");
+    if (p.error) { body.className = "fail"; body.textContent = "failed: " + p.error; }
+    else body.innerHTML = renderMarkdown(p.markdown || "");
+    root.appendChild(body);
+  }
+  view.replaceChildren(root);
+  typesetMath(root);
+}
+$("copy").addEventListener("click", async () => {
+  const text = state.tab === "json" ? documentJson() : documentMarkdown();
+  try { await navigator.clipboard.writeText(text); setMsg("copied"); } catch (_) { setMsg("copy failed", true); }
+});
+$("dl").addEventListener("click", () => {
+  const json = state.tab === "json";
+  const blob = new Blob([json ? documentJson() : documentMarkdown()], { type: json ? "application/json" : "text/markdown" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = (state.file ? state.file.name.replace(/\.pdf$/i, "") : "document") + (json ? ".json" : ".md");
+  a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+});
+
+// ── PDF preview: pdf.js from the CDN (as KaTeX), pages drawn as they come into view;
+// the browser's own viewer when pdf.js cannot load (offline), without scroll sync ──
+const PDFJS = "https://cdn.jsdelivr.net/npm/pdfjs-dist@4.4.168/build/";
+let pdfjsLoad = null;
+function loadPdfjs() {
+  if (!pdfjsLoad) pdfjsLoad = import(PDFJS + "pdf.min.mjs").then((m) => { m.GlobalWorkerOptions.workerSrc = PDFJS + "pdf.worker.min.mjs"; return m; });
+  return pdfjsLoad;
+}
+const preview = { doc: null, url: null, token: 0, observer: null, native: false };
+function applyPdfToggle() {
+  const on = !!state.file && $("showpdf").checked;
+  $("pdf").hidden = !on;
+  $("panes").classList.toggle("split", on);
+  const canSync = on && !preview.native;
+  $("sync").disabled = !canSync;
+  $("sync").parentElement.classList.toggle("off", !canSync);
+  $("showpdf").parentElement.classList.toggle("off", !state.file);
+}
+$("showpdf").addEventListener("change", () => { applyPdfToggle(); syncFrom($("view")); });
+$("sync").addEventListener("change", () => syncFrom($("view")));
+
+async function showPdf(file) {
+  const token = ++preview.token, pane = $("pdf");
+  if (preview.observer) preview.observer.disconnect();
+  if (preview.doc) { preview.doc.destroy(); preview.doc = null; }
+  if (preview.url) { URL.revokeObjectURL(preview.url); preview.url = null; }
+  preview.native = false;
+  $("showpdf").disabled = false;
+  pane.innerHTML = '<div class="empty">loading the preview…</div>';
+  pane.scrollTop = 0;
+  applyPdfToggle();
+  try {
+    const pdfjs = await loadPdfjs();
+    const doc = await pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
+    if (token !== preview.token) { doc.destroy(); return; }
+    preview.doc = doc;
+    const boxes = [];
+    for (let i = 1; i <= doc.numPages; i++) {
+      const vp = (await doc.getPage(i)).getViewport({ scale: 1 });
+      if (token !== preview.token) return;
+      const box = document.createElement("div");
+      box.className = "pdfpage"; box.dataset.page = i - 1; box.style.aspectRatio = `${vp.width} / ${vp.height}`;
+      box.innerHTML = `<span class="pno">${i}</span>`;
+      boxes.push(box);
+    }
+    pane.replaceChildren(...boxes);
+    preview.observer = new IntersectionObserver((entries) => {
+      for (const e of entries) if (e.isIntersecting) drawPage(e.target, token);
+    }, { root: pane, rootMargin: "800px 0px" });
+    boxes.forEach((b) => preview.observer.observe(b));
+    syncFrom($("view"));
+  } catch (err) {
+    if (token !== preview.token) return;
+    preview.native = true;
+    preview.url = URL.createObjectURL(file);
+    pane.innerHTML = '<p class="note">The page preview needs pdf.js from the internet; showing the browser’s viewer (no scroll sync).</p>';
+    const f = document.createElement("iframe"); f.src = preview.url; f.title = "PDF preview";
+    pane.appendChild(f);
+    applyPdfToggle();
+  }
+}
+async function drawPage(box, token) {
+  if (box.dataset.drawn || !preview.doc) return;
+  box.dataset.drawn = "1";
+  try {
+    const page = await preview.doc.getPage(+box.dataset.page + 1);
+    const dpr = window.devicePixelRatio || 1;
+    const base = page.getViewport({ scale: 1 });
+    const vp = page.getViewport({ scale: Math.min(4, Math.max(0.5, (box.clientWidth || 600) * dpr / base.width)) });
+    const c = document.createElement("canvas");
+    c.width = Math.round(vp.width); c.height = Math.round(vp.height);
+    await page.render({ canvasContext: c.getContext("2d"), viewport: vp }).promise;
+    if (token === preview.token) box.prepend(c);
+  } catch (_) { delete box.dataset.drawn; }
+}
+
+// ── scroll sync: the same page, at the same fraction of it, in the other pane ──
+function anchors(pane) {
+  const top0 = pane.getBoundingClientRect().top - pane.scrollTop;
+  return [...pane.querySelectorAll("[data-page]")].map((el) => ({ page: +el.dataset.page, top: el.getBoundingClientRect().top - top0 }));
+}
+function where(pane, list) {
+  const y = pane.scrollTop + 8;
+  let i = 0;
+  while (i + 1 < list.length && list[i + 1].top <= y) i++;
+  const end = i + 1 < list.length ? list[i + 1].top : pane.scrollHeight;
+  return { page: list[i].page, frac: Math.min(1, Math.max(0, (y - list[i].top) / Math.max(1, end - list[i].top))) };
+}
+let syncLock = null, syncTimer = 0;
+function syncFrom(src) {
+  const pdf = $("pdf"), view = $("view");
+  if (!$("sync").checked || $("sync").disabled || pdf.hidden || state.tab === "json") return;
+  if (syncLock && syncLock !== src) return;
+  const dst = src === pdf ? view : pdf;
+  const a = anchors(src), b = anchors(dst);
+  if (!a.length || !b.length) return;
+  const pos = where(src, a);
+  let j = b.findIndex((x) => x.page >= pos.page);
+  if (j < 0) j = b.length - 1;
+  const exact = b[j].page === pos.page;
+  if (!exact && j > 0) j--;  // that page is not parsed (yet): stay at the one before
+  const end = j + 1 < b.length ? b[j + 1].top : dst.scrollHeight;
+  syncLock = src;
+  dst.scrollTop = b[j].top - 8 + (exact ? pos.frac * (end - b[j].top) : 0);
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(() => { syncLock = null; }, 120);
+  const cur = src === pdf ? pos.page : b[j].page;
+  pdf.querySelectorAll(".pdfpage.current").forEach((el) => el.classList.remove("current"));
+  if (state.pages.some(Boolean)) pdf.querySelector(`.pdfpage[data-page="${cur}"]`)?.classList.add("current");
+}
+$("pdf").addEventListener("scroll", () => syncFrom($("pdf")), { passive: true });
+$("view").addEventListener("scroll", () => syncFrom($("view")), { passive: true });
+
+// ── a small Markdown renderer for hyperparse's output ─────────────────────
+// Headings, paragraphs, lists, fenced code, $$ display math $$, pipe tables,
+// HTML tables (sanitized), and inline **bold**, *italic*, `code`, ~~strike~~,
+// <u>, <sup>, <sub>, $inline math$.
+const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+const ALLOWED = new Set(["TABLE", "THEAD", "TBODY", "TFOOT", "TR", "TH", "TD", "CAPTION", "BR", "B", "STRONG", "I", "EM",
+                         "U", "S", "DEL", "SUP", "SUB", "CODE", "P", "SPAN", "DIV", "UL", "OL", "LI"]);
+const ALLOWED_ATTR = new Set(["colspan", "rowspan"]);
+function sanitize(html) {
+  const doc = new DOMParser().parseFromString(`<div>${html}</div>`, "text/html");
+  const walk = (node) => {
+    for (const el of [...node.children]) {
+      if (!ALLOWED.has(el.tagName)) { el.replaceWith(document.createTextNode(el.textContent)); continue; }
+      for (const a of [...el.attributes]) if (!ALLOWED_ATTR.has(a.name)) el.removeAttribute(a.name);
+      walk(el);
+    }
+  };
+  const root = doc.body.firstChild; walk(root);
+  return root.innerHTML;
+}
+function inline(s) {
+  const slots = [];
+  const keep = (html) => { slots.push(html); return `\u0000${slots.length - 1}\u0000`; };
+  s = s.replace(/`([^`]+)`/g, (_, c) => keep(`<code>${esc(c)}</code>`));
+  s = s.replace(/\$([^$\n]+?)\$/g, (_, t) => keep(`<span class="math-inline" data-tex="${esc(t).replace(/"/g, "&quot;")}">${esc(t)}</span>`));
+  s = s.replace(/<(\/?)(u|sup|sub|br)\s*\/?>/gi, (_, sl, t) => keep(`<${sl}${t.toLowerCase()}>`));
+  s = esc(s);
+  s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+       // CommonMark-ish: the opening * is followed and the closing * preceded by a non-space
+       // (so "2.0*×*" is an italic ×, "a * b * c" stays literal).
+       .replace(/\*(\S(?:[^*\n]*?\S)?)\*/g, "<em>$1</em>")
+       .replace(/~~([^~]+)~~/g, "<del>$1</del>")
+       .replace(/!\[([^\]]*)\]\(([^)\s]+)\)/g, (m, alt, src) =>  // extracted images only, never remote
+         images.has(src) ? `<img class="xpic" alt="${alt}" src="${images.get(src)}">` : m)
+       .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" rel="noopener noreferrer" target="_blank">$1</a>');
+  return s.replace(/\u0000(\d+)\u0000/g, (_, i) => slots[+i]);
+}
+function pipeRow(line) { return line.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim()); }
+function renderMarkdown(md) {
+  const lines = md.replace(/\r/g, "").split("\n");
+  const out = [];
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) { i++; continue; }
+    if (/^```/.test(line)) {
+      const buf = []; i++;
+      while (i < lines.length && !/^```/.test(lines[i])) buf.push(lines[i++]);
+      i++; out.push(`<pre><code>${esc(buf.join("\n"))}</code></pre>`); continue;
+    }
+    if (/^\s*\$\$/.test(line)) {
+      let buf = line.trim().slice(2);
+      if (buf.endsWith("$$") && buf.length >= 2) buf = buf.slice(0, -2);
+      else { i++; while (i < lines.length && !lines[i].includes("$$")) buf += "\n" + lines[i++]; if (i < lines.length) buf += "\n" + lines[i].replace(/\$\$.*/, ""); }
+      i++; out.push(`<div class="math-display" data-tex="${esc(buf.trim()).replace(/"/g, "&quot;")}">${esc(buf.trim())}</div>`); continue;
+    }
+    const h = /^(#{1,6})\s+(.*)$/.exec(line);
+    if (h) { out.push(`<h${h[1].length}>${inline(h[2])}</h${h[1].length}>`); i++; continue; }
+    if (/^\s*<(table|div|p|ul|ol)\b/i.test(line)) {
+      const buf = [];
+      while (i < lines.length && lines[i].trim()) buf.push(lines[i++]);
+      out.push(sanitize(buf.join("\n"))); continue;
+    }
+    if (/^\s*\|/.test(line) && i + 1 < lines.length && /^\s*\|?\s*:?-{2,}/.test(lines[i + 1])) {
+      const head = pipeRow(line); i += 2;
+      const rows = [];
+      while (i < lines.length && /^\s*\|/.test(lines[i])) rows.push(pipeRow(lines[i++]));
+      out.push("<table><thead><tr>" + head.map((c) => `<th>${inline(c)}</th>`).join("") + "</tr></thead><tbody>" +
+               rows.map((r) => "<tr>" + r.map((c) => `<td>${inline(c)}</td>`).join("") + "</tr>").join("") + "</tbody></table>");
+      continue;
+    }
+    const li = /^\s*([-*+]|\d+[.)])\s+/;
+    if (li.test(line)) {
+      const ordered = /^\s*\d/.test(line);
+      const items = [];
+      while (i < lines.length && li.test(lines[i])) items.push(lines[i++].replace(li, ""));
+      out.push(`<${ordered ? "ol" : "ul"}>` + items.map((t) => `<li>${inline(t)}</li>`).join("") + `</${ordered ? "ol" : "ul"}>`);
+      continue;
+    }
+    const buf = [];
+    while (i < lines.length && lines[i].trim() && !/^(#{1,6}\s|```|\s*\$\$|\s*<table)/i.test(lines[i]) && !li.test(lines[i])) buf.push(lines[i++]);
+    if (!buf.length) { buf.push(lines[i++]); }
+    out.push(`<p>${inline(buf.join("\n")).replace(/\n/g, " ")}</p>`);
+  }
+  return out.join("\n");
+}
+
+// ── math: KaTeX when the browser can reach the CDN, raw TeX otherwise ─────
+let katexState = "idle";  // idle | loading | ready | failed
+const katexWaiters = [];
+function loadKatex() {
+  if (katexState !== "idle") return;
+  katexState = "loading";
+  const css = document.createElement("link");
+  css.rel = "stylesheet"; css.href = "https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css";
+  document.head.appendChild(css);
+  const js = document.createElement("script");
+  js.src = "https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js";
+  js.onload = () => { katexState = "ready"; katexWaiters.splice(0).forEach((f) => f()); };
+  js.onerror = () => { katexState = "failed"; katexWaiters.splice(0).forEach((f) => f()); };
+  document.head.appendChild(js);
+}
+function typesetMath(root) {
+  const nodes = root.querySelectorAll(".math-inline, .math-display");
+  if (!nodes.length) return;
+  const run = () => {
+    for (const n of nodes) {
+      if (katexState === "ready") {
+        try { window.katex.render(n.dataset.tex, n, { displayMode: n.classList.contains("math-display"), throwOnError: false }); continue; }
+        catch (_) { /* fall through to raw */ }
+      }
+      n.classList.add("math-raw");
+    }
+  };
+  if (katexState === "ready" || katexState === "failed") return run();
+  katexWaiters.push(run); loadKatex();
+}
+</script>
+</body>
+</html>
