@@ -7,6 +7,7 @@ streaming with pings while a server starts, client disconnect, idle unload, rout
 import http.client
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -152,7 +153,9 @@ try:
           f"HTTP {s} after {time.time() - t:.1f} s")
     # a server that owns paths instead of models (hyperparse: fakeP). Its page (GET /parse) and status never start it.
     s, r = raw_req("GET", "/parse")
-    check("GET /parse: lion's parse page", s == 200 and b"<title>Lion \xc2\xb7 Parse</title>" in r, s)
+    check("GET /parse: lion's parse page", s == 200 and b"<title>Parse documents - Lion</title>" in r, s)
+    check("the parse page links the web UI's own stylesheets", isinstance(r, bytes) and b"<!-- lion:ui-styles -->" not in r
+          and re.search(rb'<link href="/_app/immutable/assets/[^"]+\.css" rel="stylesheet">', r) is not None)
     s, st = raw_req("GET", "/parse/status")
     check("page status: not running, names the server a parse would stop",
           st == {"server": "fakeP", "running": False, "starting": False, "info": None,

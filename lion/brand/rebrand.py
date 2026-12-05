@@ -57,6 +57,9 @@ REPLACEMENTS = [
     ("service-worker.js", "e.filter(e=>e!==l).map(e=>caches.delete(e)))))})",
      "e.filter(e=>e!==l).map(e=>caches.delete(e)))).then(()=>c.clients.claim()))})", 1),
 ]
+PDF_TEXT = re.compile(r"(async function [\w$]+\(e\)\{)(?=try\{let\[t,n\]=await Promise\.all\(\[[\w$]+\(\),[\w$]+\(e\)\]\),"
+                      r"r=await t\.getDocument\(\{data:n\}\)\.promise)")
+PDF_TEXT_HOOK = 'let lp=await globalThis.lionPdfText?.(e);if(typeof lp==`string`)return lp;'
 LOGO_OLD = re.compile(r'`<svg width="600" height="600" viewBox="0 0 600 600" fill="none" '
                       r'xmlns="http://www\.w3\.org/2000/svg">\n<path d="M600 392L504\.249 558.*?</svg>\n`', re.S)
 
@@ -93,6 +96,15 @@ def main():
         n += k
     if n != 1:
         sys.exit(f"rebrand: logo SVG found {n} times (expected 1)")
+    # PDF attachments as text through hyperparse: the UI's PDF-to-text function (pdf.js, every page's text items joined)
+    # first asks lion-parse.js's lionPdfText(file) (POST /parse?format=markdown); on no answer it runs as before.
+    # Found by its body, not its (minified) name.
+    n = 0
+    for p in content:
+        content[p], k = PDF_TEXT.subn(lambda m: m.group(1) + PDF_TEXT_HOOK, content[p])
+        n += k
+    if n != 1:
+        sys.exit(f"rebrand: PDF-to-text function found {n} times (expected 1; UI bundle changed?)")
     # index.html: drop the upstream build comment
     ip = os.path.join(UI, "index.html")
     content[ip] = re.sub(r"\A<!--.*?-->\s*", "", content[ip], flags=re.S)

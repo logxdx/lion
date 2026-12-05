@@ -1,214 +1,276 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" class="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Lion · Parse</title>
-<link rel="icon" href="/favicon.ico" sizes="48x48">
+<title>Parse documents - Lion</title>
 <link rel="icon" href="/favicon.svg" sizes="any" type="image/svg+xml">
-<!-- lion's document parsing page (GET /parse): hyperparse's web UI (hyperparse/hp/server/ui/index.html), in Lion's
-     monochrome look, with its status from lion (GET /parse/status, which never starts hyperparse) instead of
-     hyperparse's /models, and without the OCR model switch (it would last only until lion stops hyperparse). -->
+<!-- lion's parse page: the chat UI shows it at #/parse, in its main area (brand/lion-parse.js); opened on its own, it
+     forwards there. Built from hyperparse's web UI (hyperparse/hp/server/ui/index.html). Its look is the chat UI's: lion
+     links the UI's own stylesheets below (fonts, design tokens, light and dark), the page takes the UI's theme classes
+     from the window around it, and every colour, radius and shadow here is one of the UI's tokens. Status from lion
+     (GET /parse/status, which never starts hyperparse); no OCR model switch (it would last only until lion stops it). -->
+<!-- lion:ui-styles -->
 <style>
-:root {
-  --bg: #fafafa; --panel: #ffffff; --text: #111111; --muted: #6b6b6b; --line: #e5e5e5;
-  --accent: #111111; --on-accent: #fafafa; --accent-soft: #f0f0f0; --ok: #2b8a3e; --warn: #a16207; --err: #c92a2a;
-  --code: #f4f4f4; --shadow: 0 1px 2px rgba(0, 0, 0, .05);
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #0a0a0a; --panel: #171717; --text: #fafafa; --muted: #a3a3a3; --line: #2a2a2a;
-    --accent: #fafafa; --on-accent: #111111; --accent-soft: #262626; --ok: #69db7c; --warn: #f2c94c; --err: #ff6b6b;
-    --code: #1f1f1f; --shadow: none;
-  }
-}
-* { box-sizing: border-box; }
-html, body { margin: 0; height: 100%; }
+html, body { height: 100%; margin: 0; }
 body {
-  background: var(--bg); color: var(--text);
-  font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-  display: flex; flex-direction: column;
+  background: var(--surface-page, #292929); color: var(--fg-default, #fafafa);
+  font-family: "Lion Sans", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-size: 14px; line-height: 20px; display: flex; flex-direction: column; overflow: hidden;
+  -webkit-font-smoothing: antialiased;
 }
-header {
-  display: flex; align-items: center; gap: 16px; padding: 10px 20px;
-  border-bottom: 1px solid var(--line); background: var(--panel);
-}
-header h1 { font-size: 16px; margin: 0; letter-spacing: .2px; display: flex; align-items: center; gap: 8px; }
-header h1 span { color: var(--muted); font-weight: 400; white-space: nowrap; }
-@media (max-width: 1180px) { header h1 span { display: none; } }
-header h1 svg { width: 22px; height: 22px; fill: var(--text); }
-header nav a { color: var(--muted); text-decoration: none; padding: 4px 10px; border-radius: 6px; }
-header nav a:hover { background: var(--accent-soft); color: var(--text); }
-header nav a.here { color: var(--text); font-weight: 600; }
-@media (max-width: 860px) { header { flex-wrap: wrap; padding: 10px 16px; } main { padding: 12px 16px; } }
-#status { margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.page { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 16px; padding: 24px 32px 20px; overflow: auto; }
+@media (max-width: 760px) { .page { padding: 16px; } }
+
+/* header, as the UI's Settings page: title, muted subtitle; status as small badges */
+header { display: flex; align-items: flex-end; justify-content: space-between; gap: 10px 24px; flex-wrap: wrap; }
+header h1 { margin: 0; font-size: 24px; line-height: 32px; font-weight: 600; }
+header p { margin: 4px 0 0; color: var(--fg-muted); }
+#status { display: flex; gap: 6px; flex-wrap: wrap; }
 .pill {
-  font-size: 12px; padding: 2px 10px; border-radius: 999px; border: 1px solid var(--line);
-  color: var(--muted); white-space: nowrap;
+  display: inline-flex; align-items: center; gap: 6px; font-size: 12px; line-height: 16px; padding: 4px 10px;
+  border-radius: 999px; background: var(--badge-secondary-background); color: var(--fg-muted); white-space: nowrap;
 }
-.pill.ok { color: var(--ok); } .pill.warn { color: var(--warn); } .pill.err { color: var(--err); }
-main { flex: 1; display: grid; grid-template-columns: 320px 1fr; gap: 16px; padding: 16px 20px; min-height: 0; }
-@media (max-width: 860px) { main { grid-template-columns: 1fr; } }
-.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; box-shadow: var(--shadow); }
-aside { display: flex; flex-direction: column; gap: 16px; min-height: 0; }
+.pill.ok::before, .pill.warn::before, .pill.err::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.pill.ok { color: var(--fg-success); } .pill.warn { color: var(--fg-warning); } .pill.err { color: var(--fg-danger); }
+
+/* the composer: the UI's chat form (glass card, large radius), holding the drop zone, Parse and the options */
+.composer {
+  flex: none; display: flex; flex-direction: column; gap: 14px; padding: 12px;
+  background: var(--chat-form-background); border-radius: var(--chat-form-radius, 24px);
+  box-shadow: inset 0 0 0 .8px var(--chat-form-edge-side), var(--elevation-faint);
+}
+.row1 { display: flex; gap: 10px; align-items: stretch; }
 #drop {
-  padding: 26px 16px; text-align: center; border: 1.5px dashed var(--line); border-radius: 10px;
-  cursor: pointer; transition: border-color .15s, background .15s; color: var(--muted);
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 12px; padding: 10px 14px; cursor: pointer;
+  color: var(--fg-muted); border: 1px dashed var(--line-control); border-radius: 14px; transition: background .15s, border-color .15s;
 }
-#drop.over, #drop:hover { border-color: var(--accent); background: var(--accent-soft); }
-#drop strong { color: var(--text); display: block; margin-bottom: 4px; font-weight: 600; }
-#fname { margin-top: 8px; color: var(--text); word-break: break-all; }
-.opts { padding: 14px 16px; display: grid; gap: 10px; }
-.opts label { display: flex; align-items: center; justify-content: space-between; gap: 10px; color: var(--muted); }
+#drop:hover, #drop.over, #drop:focus-visible { background: var(--selected-row-background); border-color: var(--line-focus); outline: none; }
+#drop svg { flex: none; width: 22px; height: 22px; stroke: currentColor; fill: none; stroke-width: 1.75; }
+#drop .what { min-width: 0; }
+#drop strong { color: var(--fg-default); font-weight: 500; }
+#fname { color: var(--fg-default); font-weight: 500; word-break: break-all; }
+#fname:empty { display: none; }
+#fname:not(:empty) + .hint { display: none; }
+.opts { display: grid; grid-template-columns: repeat(auto-fill, minmax(132px, 1fr)); gap: 10px 12px; padding: 0 4px 2px; }
+.field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.field > span:first-child { color: var(--fg-muted); font-size: 12px; line-height: 16px; }
+
+/* fields: the UI's select (raised, sheen, hairline edge) and input (sunken) */
+.sel { position: relative; display: block; }
+.sel::after {
+  content: ""; position: absolute; right: 10px; top: 50%; width: 12px; height: 12px; margin-top: -6px; pointer-events: none;
+  background: var(--fg-muted);
+  -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") center / contain no-repeat;
+          mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") center / contain no-repeat;
+}
 select, input[type=number] {
-  background: var(--bg); color: var(--text); border: 1px solid var(--line); border-radius: 6px;
-  padding: 4px 8px; font: inherit; width: 110px;
+  width: 100%; height: 32px; font: inherit; color: var(--fg-default); border-radius: 8px; box-sizing: border-box;
 }
-button {
-  font: inherit; border-radius: 8px; border: 1px solid var(--line); background: var(--panel);
-  color: var(--text); padding: 7px 12px; cursor: pointer;
+select {
+  appearance: none; -webkit-appearance: none; padding: 0 28px 0 10px; cursor: pointer;
+  background: linear-gradient(var(--sheen-start, transparent), var(--sheen-end, transparent)), var(--card-background);
+  border: .8px solid var(--card-edge-side); box-shadow: var(--elevation-faint);
 }
-button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+select option { background: var(--popover); color: var(--popover-foreground); }
+input[type=number] { padding: 0 10px; background: var(--input-background); border: .8px solid var(--input-border); box-shadow: var(--input-shadow); }
+select:focus-visible, input:focus-visible { outline: none; border-color: var(--input-border-focus); }
+
+/* buttons: the UI's primary and secondary */
+button { font: inherit; cursor: pointer; }
 button:disabled { opacity: .5; cursor: default; }
-#go { width: 100%; padding: 9px; }
-.stats { padding: 14px 16px; display: grid; grid-template-columns: 1fr 1fr; gap: 10px 12px; }
-.stat .k { color: var(--muted); font-size: 12px; }
-.stat .v { font-size: 18px; font-weight: 600; font-variant-numeric: tabular-nums; }
-.bar { grid-column: 1 / -1; height: 6px; background: var(--code); border-radius: 99px; overflow: hidden; }
-.bar > div { height: 100%; width: 0; background: var(--accent); transition: width .2s; }
-#msg { grid-column: 1 / -1; color: var(--muted); font-size: 12px; min-height: 18px; }
-#msg.err { color: var(--err); }
-section.out { display: flex; flex-direction: column; min-height: 0; }
-.tabs { display: flex; gap: 4px; padding: 8px 10px; border-bottom: 1px solid var(--line); align-items: center; }
-.tab { border: none; background: none; color: var(--muted); padding: 6px 10px; border-radius: 6px; }
-.tab.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
-.tabs .spacer { flex: 1; }
-.tabs .chk { display: flex; align-items: center; gap: 5px; color: var(--muted); font-size: 13px; margin-right: 6px; cursor: pointer; }
-.tabs .chk input { margin: 0; accent-color: var(--accent); }
-.tabs .chk.off { opacity: .45; cursor: default; }
+.primary {
+  border: 0; font-weight: 500; background: var(--button-primary-background); color: var(--button-primary-text);
+  box-shadow: var(--elevation-faint);
+}
+.primary:not(:disabled):hover { background: var(--button-primary-background-hover); }
+#go { flex: none; min-height: 40px; padding: 0 24px; border-radius: 999px; }
+.secondary {
+  height: 30px; padding: 0 12px; border-radius: 8px; color: var(--button-text);
+  background: var(--button-secondary-background); border: .8px solid var(--button-secondary-border);
+}
+.secondary:not(:disabled):hover { background: var(--button-secondary-background-hover); }
+
+/* progress: one line under the composer while there is something to show */
+.progress { flex: none; display: flex; flex-direction: column; gap: 8px; padding: 0 6px; }
+.progress[hidden] { display: none; }
+.statsline { display: flex; gap: 6px 18px; flex-wrap: wrap; align-items: baseline; color: var(--fg-muted); }
+.statsline b { color: var(--fg-default); font-weight: 600; font-variant-numeric: tabular-nums; }
+#msg { margin-left: auto; font-size: 12px; line-height: 16px; }
+#msg.err { color: var(--fg-danger); }
+.bar { height: 4px; background: var(--tabs-track); border-radius: 99px; overflow: hidden; box-shadow: var(--tabs-track-shadow); }
+.bar > div { height: 100%; width: 0; background: var(--primary); border-radius: 99px; transition: width .2s; }
+
+/* output panel */
+section.out {
+  flex: 1; min-height: 360px; display: flex; flex-direction: column; overflow: hidden;
+  background: var(--surface-raised); border-radius: var(--card-radius, 14px); box-shadow: inset 0 0 0 .8px var(--card-edge-side);
+}
+.toolbar { display: flex; gap: 8px; padding: 10px 12px; align-items: center; flex-wrap: wrap; box-shadow: inset 0 -.8px 0 var(--edge-raised); }
+.toolbar .spacer { flex: 1; }
+/* the UI's tabs: a sunken track, the active tab raised */
+.tabs { display: inline-flex; gap: 2px; padding: 3px; border-radius: 10px; background: var(--tabs-track); box-shadow: var(--tabs-track-shadow); }
+.tab { height: 26px; padding: 0 12px; border: 0; border-radius: 7px; background: none; color: var(--tabs-text); font-weight: 500; }
+.tab.active { background: var(--tabs-background-active); color: var(--tabs-text-active); box-shadow: var(--elevation-faint); }
+.chk { display: flex; align-items: center; gap: 6px; color: var(--fg-muted); cursor: pointer; margin-right: 4px; }
+.chk input { margin: 0; accent-color: var(--primary); }
+.chk.off { opacity: .45; cursor: default; }
 .panes { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr); min-height: 0; }
 .panes.split { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
-@media (max-width: 860px) { .panes.split { grid-template-columns: minmax(0, 1fr); grid-template-rows: 55vh auto; } }
-#pdf { overflow: auto; padding: 16px; min-height: 300px; background: var(--code); border-right: 1px solid var(--line); }
-#pdf .empty { margin-top: 60px; }
+@media (max-width: 640px) { .panes.split { grid-template-columns: minmax(0, 1fr); grid-template-rows: 55vh auto; } }
+#pdf { overflow: auto; padding: 16px; min-height: 300px; background: var(--surface-page); box-shadow: inset -.8px 0 0 var(--edge-raised); }
 .pdfpage {
   position: relative; width: 100%; max-width: 920px; margin: 0 auto 14px; background: #fff;
-  box-shadow: 0 1px 3px rgba(16, 24, 40, .18); border-radius: 2px; overflow: hidden;
+  border-radius: 4px; overflow: hidden; box-shadow: var(--elevation-faint);
 }
 .pdfpage canvas { display: block; width: 100%; height: 100%; }
 .pdfpage .pno {
-  position: absolute; top: 6px; right: 8px; font-size: 11px; color: #475467;
-  background: rgba(255, 255, 255, .85); border: 1px solid #e3e6eb; border-radius: 99px; padding: 0 7px;
+  position: absolute; top: 6px; right: 8px; font-size: 11px; line-height: 16px; color: #555;
+  background: rgba(255, 255, 255, .9); border-radius: 99px; padding: 0 7px;
 }
-.pdfpage.current { outline: 2px solid var(--accent); outline-offset: 2px; }
-#pdf iframe { width: 100%; height: 100%; min-height: 70vh; border: 0; background: #fff; border-radius: 4px; }
-#pdf .note { color: var(--muted); font-size: 12px; margin: 0 0 8px; }
-#view { overflow: auto; padding: 22px 28px; min-height: 300px; }
-#view.mono { font: 12.5px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; word-break: break-word; }
+.pdfpage.current { outline: 2px solid var(--line-focus); outline-offset: 2px; }
+#pdf iframe { width: 100%; height: 100%; min-height: 70vh; border: 0; background: #fff; border-radius: 6px; }
+#pdf .note { color: var(--fg-muted); font-size: 12px; margin: 0 0 8px; }
+#view { overflow: auto; padding: 24px 28px; min-height: 300px; }
+#view.mono {
+  font: 12.5px/1.6 "Lion Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--fg-code); white-space: pre-wrap; word-break: break-word;
+}
 #view.mono .mdpage { margin: 0; }
-.empty { color: var(--muted); text-align: center; margin-top: 80px; }
-.page-sep {
-  display: flex; align-items: center; gap: 10px; color: var(--muted); font-size: 12px; margin: 28px 0 14px;
-}
-.page-sep::after { content: ""; flex: 1; border-top: 1px solid var(--line); }
-.page-sep .route { border: 1px solid var(--line); border-radius: 99px; padding: 0 8px; }
-.md { max-width: 900px; }
-.md h1, .md h2, .md h3, .md h4 { line-height: 1.25; margin: 1.2em 0 .5em; }
-.md h1 { font-size: 1.6em; } .md h2 { font-size: 1.35em; } .md h3 { font-size: 1.15em; }
+.empty { color: var(--fg-muted); text-align: center; margin-top: 80px; }
+.page-sep { display: flex; align-items: center; gap: 10px; color: var(--fg-muted); font-size: 12px; margin: 28px 0 14px; }
+.page-sep:first-child { margin-top: 0; }
+.page-sep::after { content: ""; flex: 1; height: .8px; background: var(--edge-raised); }
+.page-sep .route { padding: 2px 8px; border-radius: 99px; background: var(--badge-secondary-background); }
+
+/* the parsed Markdown, set like the UI's chat messages */
+.md { max-width: 860px; font-size: 15px; line-height: 1.65; }
+.md h1, .md h2, .md h3, .md h4, .md h5, .md h6 { line-height: 1.3; font-weight: 600; margin: 1.3em 0 .5em; }
+.md h1 { font-size: 1.5em; } .md h2 { font-size: 1.3em; } .md h3 { font-size: 1.12em; } .md h4 { font-size: 1em; }
 .md p { margin: .6em 0; }
-.md code { background: var(--code); padding: 1px 5px; border-radius: 4px; font-size: .92em; }
-.md pre { background: var(--code); padding: 12px; border-radius: 8px; overflow: auto; }
+.md ul, .md ol { margin: .6em 0; padding-left: 1.5em; }
+.md ul { list-style: disc; } .md ol { list-style: decimal; }
+.md li { margin: .2em 0; }
+.md strong { font-weight: 600; }
+.md a { color: var(--fg-info); text-decoration: underline; text-underline-offset: 2px; }
+.md code { background: var(--code-background); color: var(--code-foreground); padding: 1px 6px; border-radius: 6px; font: .88em "Lion Mono", ui-monospace, monospace; }
+.md pre { background: var(--surface-code); padding: 12px 14px; border-radius: 10px; overflow: auto; }
 .md pre code { background: none; padding: 0; }
-.md table { border-collapse: collapse; margin: 12px 0; font-size: 13px; display: block; overflow-x: auto; }
-.md th, .md td { border: 1px solid var(--line); padding: 4px 8px; vertical-align: top; }
-.md th { background: var(--code); }
-.md .math-display { overflow-x: auto; margin: 12px 0; text-align: center; }
-.md .math-raw { font-family: ui-monospace, monospace; background: var(--code); padding: 1px 5px; border-radius: 4px; }
-.md .fail { color: var(--err); }
-.md img.xpic { display: block; max-width: 100%; margin: 12px 0; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
+.md table { border-collapse: collapse; margin: 14px 0; font-size: 13px; line-height: 1.5; display: block; overflow-x: auto; }
+.md th, .md td { border: .8px solid var(--line-control); padding: 5px 9px; vertical-align: top; text-align: left; }
+.md th { background: var(--surface-muted); font-weight: 600; }
+.md .math-display { overflow-x: auto; margin: 14px 0; text-align: center; }
+.md .math-raw { font-family: "Lion Mono", ui-monospace, monospace; background: var(--code-background); padding: 1px 6px; border-radius: 6px; }
+.md .fail { color: var(--fg-danger); }
+.md img.xpic { display: block; max-width: 100%; margin: 14px 0; border-radius: 8px; background: #fff; box-shadow: var(--elevation-faint); }
 .gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 14px; }
-.gallery figure { margin: 0; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--panel); }
+.gallery figure { margin: 0; border-radius: 12px; overflow: hidden; background: var(--inset-group-background); box-shadow: inset 0 0 0 .8px var(--inset-group-edge-side); }
 .gallery .thumb { background: #fff; display: flex; align-items: center; justify-content: center; height: 170px; padding: 6px; }
 .gallery img { max-width: 100%; max-height: 100%; object-fit: contain; }
-.gallery figcaption { display: flex; justify-content: space-between; gap: 8px; padding: 6px 10px; font-size: 12px; color: var(--muted); }
-.gallery figcaption a { color: var(--accent); text-decoration: none; }
+.gallery figcaption { display: flex; justify-content: space-between; gap: 8px; padding: 8px 10px; font-size: 12px; color: var(--fg-muted); }
+.gallery figcaption a { color: var(--fg-default); text-decoration: none; }
 </style>
+<script>
+// Opened on its own (not inside the chat UI): go to the chat UI's #/parse, which shows this page in its main area.
+if (window.top === window && !new URLSearchParams(location.search).has("standalone")) location.replace("/#/parse");
+// The chat UI's theme (classes and data attributes of its <html>: dark / light, surface style), kept in step with it.
+(function theme() {
+  let ph;
+  try { ph = window.parent !== window && window.parent.document.documentElement; } catch (_) { ph = null; }
+  const h = document.documentElement;
+  if (!ph) { if (!matchMedia("(prefers-color-scheme: dark)").matches) h.classList.remove("dark"); return; }
+  const copy = () => {
+    h.className = ph.className;
+    for (const a of [...h.attributes]) if (a.name.startsWith("data-") && !ph.hasAttribute(a.name)) h.removeAttribute(a.name);
+    for (const a of [...ph.attributes]) if (a.name.startsWith("data-")) h.setAttribute(a.name, a.value);
+    h.style.colorScheme = getComputedStyle(ph).colorScheme;
+  };
+  copy();
+  new MutationObserver(copy).observe(ph, { attributes: true });
+})();
+</script>
 </head>
 <body>
+<div class="page">
 <header>
-  <h1><svg viewBox="0 0 600 600" aria-hidden="true"><path fill-rule="evenodd" d="M245.2 104.5A60 60 0 0 1 354.8 104.5A60 60 0 0 1 449.7 159.3A60 60 0 0 1 504.5 254.2A60 60 0 0 1 504.5 363.8A60 60 0 0 1 449.7 458.7A60 60 0 0 1 354.8 513.5A60 60 0 0 1 245.2 513.5A60 60 0 0 1 150.3 458.7A60 60 0 0 1 95.5 363.8A60 60 0 0 1 95.5 254.2A60 60 0 0 1 150.3 159.3A60 60 0 0 1 245.2 104.5ZM164 309A136 136 0 1 0 436 309A136 136 0 1 0 164 309Z"/><path d="M192 309A108 108 0 1 1 408 309A108 108 0 1 1 192 309Z"/></svg>Lion <span>Parse · PDF → Markdown with hyperparse</span></h1>
-  <nav><a href="/">Chat</a><a href="/parse" class="here">Parse</a></nav>
+  <div>
+    <h1>Parse documents</h1>
+    <p>PDF to Markdown and JSON with hyperparse, on this machine's GPU.</p>
+  </div>
   <div id="status"><span class="pill">connecting…</span></div>
 </header>
-<main>
-  <aside>
-    <div class="card" style="padding:12px">
-      <div id="drop" tabindex="0">
-        <strong>Drop a PDF here</strong>or click to choose a file
-        <div id="fname"></div>
-      </div>
-      <input id="file" type="file" accept="application/pdf,.pdf" hidden>
+<section class="composer">
+  <div class="row1">
+    <div id="drop" tabindex="0" role="button" aria-label="Choose a PDF">
+      <svg viewBox="0 0 24 24" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M12 12v6"/><path d="m15 15-3-3-3 3"/></svg>
+      <div class="what"><span id="fname"></span><span class="hint"><strong>Drop a PDF here</strong> or click to choose a file</span></div>
     </div>
-    <div class="card opts">
-      <label>OCR
-        <select id="ocr">
-          <option value="auto" selected>auto</option>
-          <option value="all">every page</option>
-          <option value="none">off</option>
-        </select>
-      </label>
-      <label>OCR render DPI <input id="dpi" type="number" min="36" max="600" step="10" value="150"></label>
-      <label>Formulas
-        <select id="formulas"><option value="1" selected>on</option><option value="0">off</option></select>
-      </label>
-      <label>Tables
-        <select id="tables" title="auto: the table-cell detector for ruled tables, LayoutNet for the others">
-          <option value="auto" selected>auto</option><option value="layoutnet">LayoutNet</option>
-          <option value="cells">cell detector</option><option value="off">text geometry</option>
-        </select>
-      </label>
-      <label>Reading order
-        <select id="order"><option value="1" selected>OrderNet</option><option value="0">XY-cut</option></select>
-      </label>
-      <label title="Save layout regions as images: pictures (incl. charts), chemical structures and stamps; tables; formulas">Extract as images
-        <select id="extract">
-          <option value="" selected>none</option>
-          <option value="images">pictures</option>
-          <option value="tables">tables</option>
-          <option value="formulas">formulas</option>
-          <option value="images,tables">pictures + tables</option>
-          <option value="all">all three</option>
-        </select>
-      </label>
-      <button id="go" class="primary" disabled>Parse</button>
-    </div>
-    <div class="card stats">
-      <div class="stat"><div class="k">Pages</div><div class="v" id="s-pages">–</div></div>
-      <div class="stat"><div class="k">Pages / s</div><div class="v" id="s-rate">–</div></div>
-      <div class="stat"><div class="k">Time</div><div class="v" id="s-time">–</div></div>
-      <div class="stat"><div class="k">OCR pages</div><div class="v" id="s-ocr">–</div></div>
-      <div class="bar"><div id="progress"></div></div>
-      <div id="msg"></div>
-    </div>
-  </aside>
-  <section class="card out">
+    <input id="file" type="file" accept="application/pdf,.pdf" hidden>
+    <button id="go" class="primary" disabled>Parse</button>
+  </div>
+  <div class="opts">
+    <label class="field"><span>OCR</span>
+      <span class="sel"><select id="ocr">
+        <option value="auto" selected>auto</option>
+        <option value="all">every page</option>
+        <option value="none">off</option>
+      </select></span>
+    </label>
+    <label class="field"><span>OCR render DPI</span><input id="dpi" type="number" min="36" max="600" step="10" value="150"></label>
+    <label class="field"><span>Formulas</span>
+      <span class="sel"><select id="formulas"><option value="1" selected>on</option><option value="0">off</option></select></span>
+    </label>
+    <label class="field"><span>Tables</span>
+      <span class="sel"><select id="tables" title="auto: the table-cell detector for ruled tables, LayoutNet for the others">
+        <option value="auto" selected>auto</option><option value="layoutnet">LayoutNet</option>
+        <option value="cells">cell detector</option><option value="off">text geometry</option>
+      </select></span>
+    </label>
+    <label class="field"><span>Reading order</span>
+      <span class="sel"><select id="order"><option value="1" selected>OrderNet</option><option value="0">XY-cut</option></select></span>
+    </label>
+    <label class="field" title="Save layout regions as images: pictures (incl. charts), chemical structures and stamps; tables; formulas"><span>Extract as images</span>
+      <span class="sel"><select id="extract">
+        <option value="" selected>none</option>
+        <option value="images">pictures</option>
+        <option value="tables">tables</option>
+        <option value="formulas">formulas</option>
+        <option value="images,tables">pictures + tables</option>
+        <option value="all">all three</option>
+      </select></span>
+    </label>
+  </div>
+</section>
+<div class="progress" id="progressrow" hidden>
+  <div class="statsline">
+    <span><b id="s-pages">–</b> pages</span>
+    <span><b id="s-rate">–</b> pages/s</span>
+    <span><b id="s-time">–</b></span>
+    <span><b id="s-ocr">–</b> with OCR</span>
+    <span id="msg"></span>
+  </div>
+  <div class="bar"><div id="progress"></div></div>
+</div>
+<section class="out">
+  <div class="toolbar">
     <div class="tabs">
       <button class="tab active" data-tab="preview">Preview</button>
       <button class="tab" data-tab="markdown">Markdown</button>
       <button class="tab" data-tab="json">JSON</button>
       <button class="tab" data-tab="images" id="tab-images" hidden>Images</button>
-      <span class="spacer"></span>
-      <label class="chk off" title="Show the uploaded PDF beside the output"><input type="checkbox" id="showpdf" checked disabled> PDF</label>
-      <label class="chk off" title="Scroll the PDF and the output together, page by page"><input type="checkbox" id="sync" checked disabled> Sync scroll</label>
-      <button id="copy" disabled>Copy</button>
-      <button id="dl" disabled>Download</button>
     </div>
-    <div class="panes" id="panes">
-      <div id="pdf" hidden></div>
-      <div id="view"><div class="empty">Parsed pages appear here as they finish.</div></div>
-    </div>
-  </section>
-</main>
+    <span class="spacer"></span>
+    <label class="chk off" title="Show the uploaded PDF beside the output"><input type="checkbox" id="showpdf" checked disabled> PDF</label>
+    <label class="chk off" title="Scroll the PDF and the output together, page by page"><input type="checkbox" id="sync" checked disabled> Sync scroll</label>
+    <button id="copy" class="secondary" disabled>Copy</button>
+    <button id="dl" class="secondary" disabled>Download</button>
+  </div>
+  <div class="panes" id="panes">
+    <div id="pdf" hidden></div>
+    <div id="view"><div class="empty">Parsed pages appear here as they finish.</div></div>
+  </div>
+</section>
+</div>
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
@@ -272,9 +334,13 @@ document.addEventListener("dragover", (e) => e.preventDefault());
 document.addEventListener("drop", (e) => { e.preventDefault(); if (e.dataTransfer.files[0]) choose(e.dataTransfer.files[0]); });
 
 // ── parsing (NDJSON stream) ───────────────────────────────────────────────
-function setMsg(text, err = false) { $("msg").textContent = text; $("msg").className = err ? "err" : ""; }
+function setMsg(text, err = false) {
+  $("msg").textContent = text; $("msg").className = err ? "err" : "";
+  if (text) $("progressrow").hidden = false;
+}
 function updateStats() {
   const done = state.pages.filter(Boolean).length;
+  $("progressrow").hidden = !state.running && !done && !$("msg").textContent;
   const secs = state.stats ? state.stats.wall_ms / 1000 : state.running ? (performance.now() - state.t0) / 1000 : 0;
   $("s-pages").textContent = state.total ? `${done} / ${state.total}` : (done || "–");
   $("s-time").textContent = secs ? secs.toFixed(secs < 10 ? 2 : 1) + " s" : "–";

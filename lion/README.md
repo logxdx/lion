@@ -26,21 +26,31 @@ starts `hyperparse_server` on demand like the other servers, on port 11502, and 
 
 | path | what |
 |---|---|
-| `GET /parse` | the parse page (`parse.html`): drop in a PDF, pick the options, read the result next to the pages |
+| `GET /parse` | the parse page (`parse.html`), shown inside the chat UI at `/#/parse` (opened on its own, it forwards there) |
 | `GET /parse/status` | the page's status: whether hyperparse runs (then its `/models`), which server a parse would stop |
 | `POST /parse` | the whole document: JSON (`{"pages": [...], "stats": {...}}`), or Markdown with `?format=markdown` |
 | `POST /parse/stream` | NDJSON, one line per page as soon as it is ready |
 | `/hyperparse/...` | the rest of hyperparse's API, without the prefix: `/hyperparse/models`, `/hyperparse/metrics`, `/hyperparse/docs` |
 
-**The parse page** opens from the chat UI's sidebar ("Parse documents", under New chat and Search; Ctrl+click opens it
-in a new tab) and goes back with its "Chat" link. It is hyperparse's own web UI in Lion's look, served by lion. Opening it starts nothing: its status comes
-from lion, and hyperparse starts at the first Parse. The status line says when a parse would stop a running model
-server. The page shows the PDF beside the parsed pages, scrolled together, and the rendered Markdown, the raw
-Markdown, the JSON and any extracted images, each to copy or download. The PDF preview (pdf.js) and math (KaTeX)
-load from jsDelivr; offline, the browser's PDF viewer and raw TeX are shown instead. The OCR model switch of
-hyperparse's UI is left out, since a switch would last only until lion stops hyperparse. A browser opening
-hyperparse's own UI (`/hyperparse`, `/hyperparse/ui`) is sent to `/parse`. Through lion, that UI's status polling would
-start hyperparse every 5 s.
+**Parse documents in the chat UI.** The sidebar's "Parse documents" entry (under New chat and Search) opens the parse
+view in the UI's main area, beside the sidebar, at `/#/parse` (Ctrl+click opens it in a new tab). Back, forward and
+reload work. The view stays alive while you use the chat, so a parsed document is still there when you come back.
+It looks like the rest of the UI: lion links the UI's own stylesheets into the page (fonts, design tokens), and the page
+follows the UI's light / dark theme. Opening it starts nothing: its status comes from lion, and hyperparse starts at the
+first Parse. The status line says when a parse would stop a running model server. The view shows the PDF beside the
+parsed pages, scrolled together, and the rendered Markdown, the raw Markdown, the JSON and any extracted images, each
+to copy or download. The PDF preview (pdf.js) and math (KaTeX) load from jsDelivr; offline, the browser's PDF viewer and
+raw TeX are shown instead. The OCR model switch of hyperparse's UI is left out, since a switch would last only until
+lion stops hyperparse. A browser opening hyperparse's own UI (`/hyperparse`, `/hyperparse/ui`) is sent to the parse view.
+Through lion, that UI's status polling would start hyperparse every 5 s.
+
+**PDF attachments in the chat go through hyperparse.** When a PDF is attached to a message as text (the default; also
+the text sent beside the page images when "PDF as images" is on with a vision model), the model gets hyperparse's
+Markdown: headings, lists, tables, formulas, reading order, and OCR for scanned pages. Before, it got pdf.js's raw
+text items joined. Each file is parsed once, when it is attached; sending reuses that result. If hyperparse fails or is
+not installed, the UI falls back to pdf.js as before. Parsing stops the running model server, which the next message
+starts again: about 4 s each way, plus re-reading the conversation. To go back to pdf.js, run
+`localStorage.setItem("lion.pdfText", "pdfjs")` in the browser console on the Lion page; remove the key to undo.
 
 The PDF goes in as the raw body, a multipart field `file`, or JSON `{"pdf": "<base64>"}`. Options are query parameters:
 `ocr=auto|all|none`, `dpi`, `formulas`, `tables`, `table_model`, `order`, `markdown`, `extract`.
@@ -150,7 +160,14 @@ server you start yourself (for example raon-serve on :11435) holds GPU memory th
 - `lion-mark.svg`;
 - `build_assets.py` (icons and splash screens, `make assets`);
 - `rebrand.py` (names, help texts, logo, icons; renames each content-hashed file it changes);
-- `lion-parse.js`, which `rebrand.py` adds to the UI's `index.html`. It puts "Parse documents" in the sidebar, as a copy
-  of the Search entry, so it matches both themes. If a new UI bundle has no Search entry, the sidebar stays as it is.
-  `rebrand.py` puts a hash of itself and `lion-parse.js` into the service worker's cache name. After a rebuilt UI is
+- `lion-parse.js`, which `rebrand.py` adds to the UI's `index.html`:
+  - "Parse documents" in the sidebar, as a copy of the Search entry, so it matches both themes. If a new UI bundle has
+    no Search entry, the sidebar stays as it is.
+  - The parse view at `#/parse`. The UI's router has no such route, so the script places a frame over the main area
+    and keeps it there as the sidebar opens, closes or is resized. The entry changes the URL with `pushState`: for a
+    hash route it doesn't know, the router would reload the whole page and lose the view's results.
+  - `lionPdfText(file)`, which sends PDF attachments to hyperparse. `rebrand.py` makes the UI's PDF-to-text function
+    call it first, finding that function by its body rather than its minified name. If the body isn't found exactly
+    once, `make webui` stops with an error.
+- `rebrand.py` puts a hash of itself and `lion-parse.js` into the service worker's cache name. After a rebuilt UI is
   installed, one plain reload picks up the change, even when the upstream bundle version is the same.

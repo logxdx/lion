@@ -22,6 +22,7 @@ import json
 import mimetypes
 import os
 import queue
+import re
 import signal
 import socket
 import subprocess
@@ -473,6 +474,16 @@ class Gateway:
                 return b, path[len(b.mount):] or "/"
         return None
 
+    def ui_styles(self):
+        """The web UI's stylesheet links (from its index.html, relative hrefs made absolute), for a server's page."""
+        try:
+            with open(os.path.join(self.ui_dir, "index.html"), encoding="utf-8") as f:
+                index = f.read()
+        except OSError:
+            return ""
+        links = re.findall(r'<link\b[^>]*\brel="stylesheet"[^>]*>', index)
+        return "\n".join(re.sub(r'href="\./', 'href="/', link) for link in links)
+
     def page_status(self, b):
         """The state of b for its page, without starting it: running or starting, which server runs instead (a parse
         stops it first) and whether it is busy; while b runs, also its GET /models (straight to it, so the page's
@@ -571,7 +582,7 @@ def make_handler(gw):
                 return self.keepalive_sse()
             for b in gw.backends:
                 if b.page_path and p == b.page_path:
-                    return self.send_file(b.page_file, "text/html; charset=utf-8")
+                    return self.send_page(b.page_file)
                 if b.page_path and p == b.page_path + "/status":
                     return self.send_json(gw.page_status(b))
                 if p in b.page_instead_of and "text/html" in (self.headers.get("Accept") or ""):
@@ -622,12 +633,17 @@ def make_handler(gw):
             b, upath = gw.path_backend(u.path)
             self.proxy(b, raw, upath=upath + ("?" + u.query if u.query else ""))
 
-        def send_file(self, path, ctype):
+        def send_page(self, path):
+            """A server's page; its "<!-- lion:ui-styles -->" becomes the web UI's own stylesheet links (fonts, design
+            tokens, light and dark), so the page looks like the UI it is shown in."""
             try:
-                with open(path, "rb") as f:
-                    data = f.read()
+                with open(path, encoding="utf-8") as f:
+                    html = f.read()
             except (OSError, TypeError) as e:
                 return self.send_error_json(404, f"page not found: {e}")
+            self.send_bytes(html.replace("<!-- lion:ui-styles -->", gw.ui_styles()).encode(), "text/html; charset=utf-8")
+
+        def send_bytes(self, data, ctype):
             self.send_response(200)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
