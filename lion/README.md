@@ -32,7 +32,8 @@ starts `hyperparse_server` on demand like the other servers, on port 11502, and 
 | `POST /parse/stream` | NDJSON, one line per page as soon as it is ready |
 | `/hyperparse/...` | the rest of hyperparse's API, without the prefix: `/hyperparse/models`, `/hyperparse/metrics`, `/hyperparse/docs` |
 
-**The parse page** is hyperparse's own web UI in Lion's look, served by lion. Opening it starts nothing: its status comes
+**The parse page** opens from the chat UI's sidebar ("Parse documents", under New chat and Search; Ctrl+click opens it
+in a new tab) and goes back with its "Chat" link. It is hyperparse's own web UI in Lion's look, served by lion. Opening it starts nothing: its status comes
 from lion, and hyperparse starts at the first Parse. The status line says when a parse would stop a running model
 server. The page shows the PDF beside the parsed pages, scrolled together, and the rendered Markdown, the raw
 Markdown, the JSON and any extracted images, each to copy or download. The PDF preview (pdf.js) and math (KaTeX)
@@ -148,4 +149,8 @@ server you start yourself (for example raon-serve on :11435) holds GPU memory th
 
 - `lion-mark.svg`;
 - `build_assets.py` (icons and splash screens, `make assets`);
-- `rebrand.py` (names, help texts, logo, icons; renames each content-hashed file it changes).
+- `rebrand.py` (names, help texts, logo, icons; renames each content-hashed file it changes);
+- `lion-parse.js`, which `rebrand.py` adds to the UI's `index.html`. It puts "Parse documents" in the sidebar, as a copy
+  of the Search entry, so it matches both themes. If a new UI bundle has no Search entry, the sidebar stays as it is.
+  `rebrand.py` puts a hash of itself and `lion-parse.js` into the service worker's cache name. After a rebuilt UI is
+  installed, one plain reload picks up the change, even when the upstream bundle version is the same.

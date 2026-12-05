@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Rebrand the prebuilt web UI bundle (llama.cpp's, MIT) as Lion: name, titles, logo, icons, splash screens,
-and the help texts that point at llama-server. Run by `make webui` on the extracted bundle.
+and the help texts that point at llama-server; and add Lion's own sidebar entry, "Parse documents" (lion-parse.js,
+a script of index.html, opening lion's /parse page). Run by `make webui` on the extracted bundle.
 
 Each text replacement must match (a different bundle version fails loudly instead of half-patching). Files under
 _app/immutable/ are served with year-long caching, so every file whose content changes gets a new name and all
@@ -17,6 +18,10 @@ import sys
 UI = sys.argv[1]
 HERE = os.path.dirname(os.path.abspath(__file__))
 TEXT_EXT = (".js", ".css", ".html", ".json", ".webmanifest")
+# Lion's own revision of the bundle (this script and lion-parse.js), part of the service worker's cache name: when either
+# changes, so does service-worker.js, so browsers install the new UI (and drop the cached index.html) at the next load,
+# even when the upstream bundle is the same version.
+REV = hashlib.sha256(b"".join(open(os.path.join(HERE, f), "rb").read() for f in ("rebrand.py", "lion-parse.js"))).hexdigest()[:8]
 
 # (file glob: "main" = the big shared chunk, "*" = any JS/CSS/HTML file), old, new, expected count (None = >= 1)
 REPLACEMENTS = [
@@ -44,7 +49,7 @@ REPLACEMENTS = [
     ("*", "ggml-org/GLM-4.7-Flash-GGUF:Q8_0", "raon-1-nano", 1),
     ("*", "Llama Sans", "Lion Sans", None),                    # font-family names (the files keep their names)
     ("*", "Llama Mono", "Lion Mono", None),
-    ("service-worker.js", "`llama-ui-${a}`", "`lion-${a}`", 1),  # cache name
+    ("service-worker.js", "`llama-ui-${a}`", f"`lion-{REV}-${{a}}`", 1),  # cache name
     # a new service worker takes over at once (upstream waits for the "Update available -> Reload" click, and until
     # then serves the old cached index.html, headers included): one plain reload picks up a new UI version
     ("service-worker.js", "e.addAll(u.map(e=>new Request(e,{cache:`reload`})))))})",
@@ -91,6 +96,10 @@ def main():
     # index.html: drop the upstream build comment
     ip = os.path.join(UI, "index.html")
     content[ip] = re.sub(r"\A<!--.*?-->\s*", "", content[ip], flags=re.S)
+    # index.html: Lion's own additions to the UI (brand/lion-parse.js: "Parse documents" in the sidebar -> /parse)
+    if content[ip].count("</body>") != 1:
+        sys.exit("rebrand: index.html has no single </body> (UI bundle changed?)")
+    content[ip] = content[ip].replace("</body>", '\t<script src="./lion-parse.js"></script>\n\t</body>')
     # manifest
     mp = os.path.join(UI, "manifest.webmanifest")
     content[mp] = (content[mp].replace('"name":"llama-ui"', '"name":"Lion"')
@@ -127,6 +136,7 @@ def main():
         if not os.path.exists(os.path.join(UI, fn)):
             sys.exit(f"rebrand: {fn} is not in the bundle")
         shutil.copyfile(os.path.join(assets, fn), os.path.join(UI, fn))
+    shutil.copyfile(os.path.join(HERE, "lion-parse.js"), os.path.join(UI, "lion-parse.js"))
     open(os.path.join(UI, "NOTICE.txt"), "w").write(
         "This web UI is llama.cpp's (https://github.com/ggml-org/llama.cpp, ui/apps/chat), MIT License,\n"
         "Copyright (c) 2023-2026 The ggml authors. Rebranded for Lion by brand/rebrand.py.\n")
